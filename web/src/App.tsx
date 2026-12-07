@@ -14,6 +14,7 @@ import { Sidebar, type WebTab } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
+import { formatGmailScanError } from './lib/gmailErrors';
 import { AuthPage } from './pages/AuthPage';
 import { CalendarPage } from './pages/CalendarPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -190,7 +191,7 @@ function LoopayShell() {
         showToast('Son 30 günlük satın almalar kontrol edildi, yeni zam bulunamadı.');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gmail kontrolü başarısız.', 'error');
+      showToast(formatGmailScanError(err, 'Gmail kontrolü başarısız.'), 'error');
     } finally {
       setSyncingGmail(false);
     }

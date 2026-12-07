@@ -33,6 +33,7 @@ import {
   type SubscriptionStatus,
 } from '@loopay/shared';
 import { useAuth } from '../context/AuthContext';
+import { formatGmailScanError } from '../lib/gmailErrors';
 import { useToast } from '../context/ToastContext';
 import { ServiceLogo } from './ServiceLogo';
 import { SharedPlanControl } from './SharedPlanControl';
@@ -414,7 +415,7 @@ export function AddSubscriptionModal({
         showToast(`Gmail taramasında ${res.candidates.length} abonelik tespit edildi.`);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gmail taranamadı.', 'error');
+      showToast(formatGmailScanError(err, 'Gmail taranamadı.'), 'error');
     } finally {
       setParsing(false);
     }

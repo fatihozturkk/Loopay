@@ -2,10 +2,14 @@ import base64
 import calendar
 import html
 import logging
+import random
 import re
 import statistics
 import sys
+import threading
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parseaddr, parsedate_to_datetime
@@ -139,27 +143,37 @@ TEXT_DATE_MDY_RE = re.compile(
     r"\b(?P<mon>[a-zA-ZçğıöşüÇĞİÖŞÜ]+)\s+(?P<d>\d{1,2})(?:,?\s+(?P<y>20\d{2}))?\b"
 )
 
-_GMAIL_KEYWORD_CLAUSE = (
-    "(category:purchases OR fatura OR makbuz OR makbuzun OR abonelik OR üyelik "
-    "OR ödeme OR yenileme OR iptal OR deneme OR receipt OR invoice OR subscription "
-    "OR billing OR renewal OR cancelled OR trial)"
+GMAIL_SCAN_MAX_RESULTS = 60
+GMAIL_RECENT_SYNC_MAX_RESULTS = 40
+GMAIL_MAX_CONCURRENCY = 4
+GMAIL_BATCH_DELAY_SECONDS = 0.35
+GMAIL_RETRY_MAX_ATTEMPTS = 4
+GMAIL_RETRY_BASE_DELAY_SECONDS = 1.5
+
+_GMAIL_CORE_BILLING_CLAUSE = (
+    "(fatura OR makbuz OR makbuzun OR abonelik OR yenileme OR deneme "
+    "OR receipt OR invoice OR subscription OR billing OR renewal OR trial)"
 )
+
+_GMAIL_KEYWORD_CLAUSE = f"(category:purchases OR {_GMAIL_CORE_BILLING_CLAUSE})"
 
 _GMAIL_SENDER_CLAUSE = (
     "(from:spotify.com OR from:netflix.com OR from:google.com OR from:apple.com "
     "OR from:amazon OR from:openai.com OR from:anthropic.com OR from:figma.com "
     "OR from:adobe.com OR from:microsoft.com OR from:exxen.com OR from:blutv.com "
-    "OR from:gain.tv) -from:insideapple.apple.com"
+    "OR from:gain.tv)"
 )
 
 GMAIL_SUBSCRIPTION_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social) "
-    f"OR ({_GMAIL_SENDER_CLAUSE} -category:social)) newer_than:90d"
+    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social -category:forums) "
+    f"OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE} -category:promotions -category:social -category:forums)) "
+    "-from:insideapple.apple.com newer_than:1y"
 )
 
 GMAIL_RECENT_SYNC_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social) "
-    f"OR ({_GMAIL_SENDER_CLAUSE} -category:social)) newer_than:60d"
+    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social -category:forums) "
+    f"OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE} -category:promotions -category:social -category:forums)) "
+    "-from:insideapple.apple.com newer_than:60d"
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -2210,11 +2224,99 @@ def _resolve_google_build():
     return build
 
 
+_RATE_LIMIT_KEYWORDS = (
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "quotaexceeded",
+    "quota exceeded",
+    "total query cost",
+    "rate limit",
+    "too many requests",
+)
+
+
+def is_gmail_rate_limit_reason(status_code: int | None, reason: str) -> bool:
+    if status_code == 429:
+        return True
+    if status_code == 403:
+        lower = (reason or "").lower()
+        return any(marker in lower for marker in _RATE_LIMIT_KEYWORDS)
+    return False
+
+
+def _extract_rate_limit_info(exc: Exception) -> tuple[bool, float | None]:
+    status_code: int | None = None
+    reason_text = ""
+    retry_after_raw: str | None = None
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+        reason_text = exc.response.text or str(exc)
+        retry_after_raw = exc.response.headers.get("Retry-After")
+    elif hasattr(exc, "resp"):
+        resp_obj = getattr(exc, "resp", None)
+        raw_status = getattr(resp_obj, "status", None)
+        if raw_status is not None:
+            try:
+                status_code = int(raw_status)
+            except (TypeError, ValueError):
+                status_code = None
+        if hasattr(resp_obj, "get"):
+            retry_after_raw = resp_obj.get("retry-after") or resp_obj.get("Retry-After")
+        content = getattr(exc, "content", None)
+        if isinstance(content, bytes):
+            reason_text = content.decode("utf-8", errors="ignore")
+        elif content is not None:
+            reason_text = str(content)
+        else:
+            reason_text = str(exc)
+
+    if not is_gmail_rate_limit_reason(status_code, reason_text):
+        return False, None
+
+    retry_after: float | None = None
+    if retry_after_raw:
+        try:
+            retry_after = min(15.0, max(0.5, float(retry_after_raw)))
+        except (TypeError, ValueError):
+            retry_after = None
+    return True, retry_after
+
+
+def _execute_with_backoff(
+    fn,
+    *,
+    op_name: str,
+    max_attempts: int = GMAIL_RETRY_MAX_ATTEMPTS,
+    base_delay: float = GMAIL_RETRY_BASE_DELAY_SECONDS,
+):
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            is_rate_limit, retry_after = _extract_rate_limit_info(exc)
+            if not is_rate_limit or attempt >= max_attempts:
+                raise
+            delay = (
+                retry_after
+                if retry_after is not None
+                else min(12.0, base_delay * (2 ** (attempt - 1)) + random.uniform(0.05, 0.35))
+            )
+            logger.warning(
+                "Gmail API rate limit on %s (attempt %d/%d); backing off %.2fs",
+                op_name,
+                attempt,
+                max_attempts,
+                delay,
+            )
+            time.sleep(delay)
+
+
 def fetch_and_scan_gmail(
-    credentials, max_results: int = 200, query: str | None = None
+    credentials, max_results: int = GMAIL_SCAN_MAX_RESULTS, query: str | None = None
 ) -> tuple[int, list[ParsedSubscriptionCandidateOut]]:
     effective_query = query or GMAIL_SUBSCRIPTION_QUERY
-    capped_max = min(max(1, max_results), 200)
+    capped_max = min(max(1, max_results), GMAIL_SCAN_MAX_RESULTS)
     msg_ids: list[str] = []
     seen_ids: set[str] = set()
     pages_fetched = 0
@@ -2224,6 +2326,8 @@ def fetch_and_scan_gmail(
         service = google_build("gmail", "v1", credentials=credentials, cache_discovery=False)
         page_token: str | None = None
         while len(msg_ids) < capped_max:
+            if pages_fetched > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
+                time.sleep(GMAIL_BATCH_DELAY_SECONDS)
             remaining = capped_max - len(msg_ids)
             list_kwargs: dict = {
                 "userId": "me",
@@ -2232,7 +2336,10 @@ def fetch_and_scan_gmail(
             }
             if page_token:
                 list_kwargs["pageToken"] = page_token
-            list_resp = service.users().messages().list(**list_kwargs).execute()
+            list_resp = _execute_with_backoff(
+                lambda kwargs=list_kwargs: service.users().messages().list(**kwargs).execute(),
+                op_name="messages.list",
+            )
             pages_fetched += 1
             for ref in list_resp.get("messages") or []:
                 mid = ref.get("id")
@@ -2254,15 +2361,35 @@ def fetch_and_scan_gmail(
         if not msg_ids:
             return 0, []
 
-        raw_messages: list[dict] = []
-        for msg_id in msg_ids:
-            raw_msg = (
-                service.users()
-                .messages()
-                .get(userId="me", id=msg_id, format="full")
-                .execute()
+        thread_local = threading.local()
+
+        def _get_thread_service():
+            svc = getattr(thread_local, "service", None)
+            if svc is None:
+                svc = google_build("gmail", "v1", credentials=credentials, cache_discovery=False)
+                thread_local.service = svc
+            return svc
+
+        def _fetch_one_sdk(mid: str) -> dict:
+            return _execute_with_backoff(
+                lambda: (
+                    _get_thread_service()
+                    .users()
+                    .messages()
+                    .get(userId="me", id=mid, format="full")
+                    .execute()
+                ),
+                op_name=f"messages.get({mid})",
             )
-            raw_messages.append(raw_msg)
+
+        raw_messages: list[dict] = []
+        max_workers = min(GMAIL_MAX_CONCURRENCY, len(msg_ids))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for batch_start in range(0, len(msg_ids), GMAIL_MAX_CONCURRENCY):
+                if batch_start > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
+                    time.sleep(GMAIL_BATCH_DELAY_SECONDS)
+                batch_ids = msg_ids[batch_start : batch_start + GMAIL_MAX_CONCURRENCY]
+                raw_messages.extend(pool.map(_fetch_one_sdk, batch_ids))
         return parse_gmail_messages(raw_messages)
 
     with httpx.Client(
@@ -2272,6 +2399,8 @@ def fetch_and_scan_gmail(
     ) as client:
         page_token = None
         while len(msg_ids) < capped_max:
+            if pages_fetched > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
+                time.sleep(GMAIL_BATCH_DELAY_SECONDS)
             remaining = capped_max - len(msg_ids)
             params: dict[str, str | int] = {
                 "q": effective_query,
@@ -2279,9 +2408,13 @@ def fetch_and_scan_gmail(
             }
             if page_token:
                 params["pageToken"] = page_token
-            list_res = client.get("/messages", params=params)
-            list_res.raise_for_status()
-            list_payload = list_res.json()
+
+            def _list_httpx(req_params=params) -> dict:
+                res = client.get("/messages", params=req_params)
+                res.raise_for_status()
+                return res.json()
+
+            list_payload = _execute_with_backoff(_list_httpx, op_name="messages.list")
             pages_fetched += 1
             for ref in list_payload.get("messages") or []:
                 mid = ref.get("id")
@@ -2303,10 +2436,21 @@ def fetch_and_scan_gmail(
         if not msg_ids:
             return 0, []
 
+        def _fetch_one_httpx(mid: str) -> dict:
+            def _call() -> dict:
+                res = client.get(f"/messages/{mid}", params={"format": "full"})
+                res.raise_for_status()
+                return res.json()
+
+            return _execute_with_backoff(_call, op_name=f"messages.get({mid})")
+
         raw_messages = []
-        for msg_id in msg_ids:
-            msg_res = client.get(f"/messages/{msg_id}", params={"format": "full"})
-            msg_res.raise_for_status()
-            raw_messages.append(msg_res.json())
+        max_workers = min(GMAIL_MAX_CONCURRENCY, len(msg_ids))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for batch_start in range(0, len(msg_ids), GMAIL_MAX_CONCURRENCY):
+                if batch_start > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
+                    time.sleep(GMAIL_BATCH_DELAY_SECONDS)
+                batch_ids = msg_ids[batch_start : batch_start + GMAIL_MAX_CONCURRENCY]
+                raw_messages.extend(pool.map(_fetch_one_httpx, batch_ids))
 
     return parse_gmail_messages(raw_messages)

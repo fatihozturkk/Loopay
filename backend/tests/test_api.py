@@ -713,7 +713,7 @@ def test_scan_gmail_mocked_dedup_and_privacy(client: TestClient, monkeypatch):
             assert "category:purchases" in q
             assert "makbuzun" in q
             assert "from:spotify.com" in q
-            assert "newer_than:90d" in q
+            assert "newer_than:1y" in q
             assert pageToken is None
             return _FakeExec({"messages": [{"id": k} for k in fake_messages]})
 
@@ -2681,4 +2681,173 @@ def test_root_health_and_cloud_config(client: TestClient):
 
     # Startup schema check remains idempotent on existing SQLite DB
     _ensure_schema_columns()
+
+
+def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient, monkeypatch):
+    import base64
+    import json
+    import threading
+    import time as py_time
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.gmail_pipeline import (
+        GMAIL_MAX_CONCURRENCY,
+        GMAIL_SCAN_MAX_RESULTS,
+        GMAIL_SUBSCRIPTION_QUERY,
+        fetch_and_scan_gmail,
+    )
+
+    assert "newer_than:1y" in GMAIL_SUBSCRIPTION_QUERY
+    assert "-category:promotions" in GMAIL_SUBSCRIPTION_QUERY
+    assert "-category:forums" in GMAIL_SUBSCRIPTION_QUERY
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("app.gmail_pipeline.time.sleep", lambda s: sleep_calls.append(float(s)))
+
+    def _b64(text: str) -> str:
+        return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+
+    # 80 IDs returned by list, but cap must restrict messages.get to GMAIL_SCAN_MAX_RESULTS (60)
+    all_ids = [f"msg-{i}" for i in range(80)]
+    fetched_ids: list[str] = []
+    attempts: dict[str, int] = {}
+    active_lock = threading.Lock()
+    active_count = 0
+    max_active_seen = 0
+
+    def _fake_rate_limit_http_error(msg_id: str) -> httpx.HTTPStatusError:
+        req = httpx.Request("GET", f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{msg_id}")
+        resp = httpx.Response(
+            403,
+            json={
+                "error": {
+                    "code": 403,
+                    "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'.",
+                    "errors": [{"reason": "rateLimitExceeded", "domain": "usageLimits"}],
+                }
+            },
+            request=req,
+        )
+        return httpx.HTTPStatusError("403 rateLimitExceeded", request=req, response=resp)
+
+    class _ThrottledExec:
+        def __init__(self, op: str, msg_id: str | None = None):
+            self._op = op
+            self._msg_id = msg_id
+
+        def execute(self):
+            nonlocal active_count, max_active_seen
+            if self._op == "list":
+                return {"messages": [{"id": mid} for mid in all_ids[:GMAIL_SCAN_MAX_RESULTS]]}
+
+            assert self._msg_id is not None
+            with active_lock:
+                active_count += 1
+                max_active_seen = max(max_active_seen, active_count)
+            try:
+                py_time.sleep(0.01)
+                with active_lock:
+                    attempts[self._msg_id] = attempts.get(self._msg_id, 0) + 1
+                    cur_attempt = attempts[self._msg_id]
+                # Simulate transient 403 rateLimitExceeded on first 2 attempts for msg-0
+                if self._msg_id == "msg-0" and cur_attempt <= 2:
+                    raise _fake_rate_limit_http_error(self._msg_id)
+                with active_lock:
+                    fetched_ids.append(self._msg_id)
+                return {
+                    "id": self._msg_id,
+                    "snippet": "Netflix aylık fatura 229,99 TL",
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "Netflix <info@mailer.netflix.com>"},
+                            {"name": "Subject", "value": "Netflix Faturanız"},
+                            {"name": "Date", "value": "Thu, 03 Dec 2026 10:00:00 +0000"},
+                        ],
+                        "mimeType": "text/plain",
+                        "body": {"data": _b64("Netflix aylık abonelik ödemeniz alındı. Toplam: 229,99 TL")},
+                    },
+                }
+            finally:
+                with active_lock:
+                    active_count -= 1
+
+    class _ThrottledMessagesResource:
+        def list(self, userId, q, maxResults, pageToken=None):
+            assert maxResults <= GMAIL_SCAN_MAX_RESULTS
+            return _ThrottledExec("list")
+
+        def get(self, userId, id, format):
+            assert format == "full"
+            return _ThrottledExec("get", id)
+
+    class _ThrottledGmailService:
+        def users(self):
+            return SimpleNamespace(messages=lambda: _ThrottledMessagesResource())
+
+    monkeypatch.setattr(
+        "app.smart_import.build",
+        lambda api_name, version, credentials, cache_discovery=False: _ThrottledGmailService(),
+    )
+
+    scanned, candidates = fetch_and_scan_gmail(object(), max_results=200)
+    assert scanned == GMAIL_SCAN_MAX_RESULTS
+    assert len(fetched_ids) == GMAIL_SCAN_MAX_RESULTS
+    assert max_active_seen <= GMAIL_MAX_CONCURRENCY
+    assert attempts["msg-0"] == 3
+    # Verify batch pacing delays (0.35) AND increasing exponential backoff delays (>= 1.5, >= 3.0)
+    assert any(d >= 1.5 for d in sleep_calls)
+    assert any(d >= 3.0 for d in sleep_calls)
+    assert len(candidates) >= 1
+
+    # Persistent 403 rateLimitExceeded on /api/import/scan-gmail -> HTTP 429 with rate-limit Turkish message
+    unique_email = f"gmail_rl_{date.today().isoformat()}_{id(client)}@loopay.app"
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": unique_email,
+            "full_name": "Rate Limit User",
+            "password": "securepassword123",
+        },
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    from app.database import SessionLocal
+    from app.google_oauth import GMAIL_READONLY_SCOPE
+    from app.models import GoogleOAuthToken, User
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == unique_email).one()
+        db.add(
+            GoogleOAuthToken(
+                user_id=user.id,
+                google_sub=f"sub-{user.id}",
+                access_token="fake-access-token",
+                refresh_token="fake-refresh-token",
+                scopes=f"openid email profile {GMAIL_READONLY_SCOPE}",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setattr(
+        "app.routers.smart_import.build_gmail_credentials",
+        lambda row, session: object(),
+    )
+
+    def _always_rate_limited(creds, max_results=GMAIL_SCAN_MAX_RESULTS):
+        raise _fake_rate_limit_http_error("msg-always")
+
+    monkeypatch.setattr("app.routers.smart_import.fetch_and_scan_gmail", _always_rate_limited)
+    rl_resp = client.post("/api/import/scan-gmail", headers=headers)
+    assert rl_resp.status_code == 429
+    detail = rl_resp.json()["detail"]
+    assert detail == "Gmail tarama hız sınırına takıldı, 1 dakika sonra tekrar deneyin."
+    assert "erişim" not in detail.lower()
+    assert "reddedildi" not in detail.lower()
+
 

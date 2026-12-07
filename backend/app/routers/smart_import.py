@@ -12,6 +12,7 @@ except ImportError:
         pass
 
 from ..database import get_db
+from ..gmail_pipeline import GMAIL_SCAN_MAX_RESULTS, is_gmail_rate_limit_reason
 from ..gmail_sync import sync_user_gmail_for_hikes
 from ..google_oauth import OAuthRefreshError, build_gmail_credentials, has_gmail_scope
 from ..models import User
@@ -67,6 +68,12 @@ def _extract_google_api_reason(exc: Exception) -> str:
 def _raise_for_gmail_http_error(user_id: str, status_code: int | None, reason: str, exc: Exception) -> None:
     logger.error("Gmail API error for user %s (status=%s): %s", user_id, status_code, reason)
     lower = reason.lower()
+    if is_gmail_rate_limit_reason(status_code, reason):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Gmail tarama hız sınırına takıldı, 1 dakika sonra tekrar deneyin.",
+        ) from exc
+
     if status_code == 403:
         if "insufficient" in lower or "scope" in lower:
             raise HTTPException(
@@ -192,7 +199,7 @@ def scan_gmail_subscriptions(
     # Strictly processed in memory; raw email bodies are never persisted.
     try:
         creds = build_gmail_credentials(token_row, db)
-        scanned, candidates = fetch_and_scan_gmail(creds, max_results=200)
+        scanned, candidates = fetch_and_scan_gmail(creds, max_results=GMAIL_SCAN_MAX_RESULTS)
     except OAuthRefreshError as exc:
         logger.error("Gmail token refresh error for user %s: %s", current_user.id, exc)
         raise HTTPException(
@@ -262,13 +269,25 @@ def sync_gmail_if_stale(
         reason = _extract_google_api_reason(exc)
         if not force:
             logger.warning("Silent Gmail sync HTTP error for user %s: %s", current_user.id, reason)
-            return GmailSyncResponseOut(synced=False, skipped=True, reason="api_error")
+            return GmailSyncResponseOut(
+                synced=False,
+                skipped=True,
+                reason="rate_limited" if is_gmail_rate_limit_reason(status_code, reason) else "api_error",
+            )
         _raise_for_gmail_http_error(current_user.id, status_code, reason, exc)
     except httpx.HTTPStatusError as exc:
         reason = _extract_google_api_reason(exc)
         if not force:
             logger.warning("Silent Gmail sync HTTP error for user %s: %s", current_user.id, reason)
-            return GmailSyncResponseOut(synced=False, skipped=True, reason="api_error")
+            return GmailSyncResponseOut(
+                synced=False,
+                skipped=True,
+                reason=(
+                    "rate_limited"
+                    if is_gmail_rate_limit_reason(exc.response.status_code, reason)
+                    else "api_error"
+                ),
+            )
         _raise_for_gmail_http_error(current_user.id, exc.response.status_code, reason, exc)
     except Exception as exc:
         logger.exception("Gmail stale sync error for user %s", current_user.id)

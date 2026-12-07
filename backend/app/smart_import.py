@@ -9,7 +9,9 @@ from .catalog import CATALOG_ALIASES, CATALOG_BY_ID
 from .gmail_pipeline import (
     AMOUNT_PATTERNS,
     DMY_DATE_RE,
+    GMAIL_MAX_CONCURRENCY,
     GMAIL_RECENT_SYNC_QUERY,
+    GMAIL_SCAN_MAX_RESULTS,
     GMAIL_SUBSCRIPTION_QUERY,
     ISO_DATE_RE,
     MONTHS_MAP,
@@ -28,6 +30,7 @@ from .gmail_pipeline import (
     build,
     extract_gmail_message_fields,
     fetch_and_scan_gmail,
+    is_gmail_rate_limit_reason,
     parse_gmail_messages,
     stage1_filter_noise,
     stage2_classify_intent,
@@ -212,7 +215,9 @@ def parse_pdf_bytes(raw_bytes: bytes) -> tuple[int, list[ParsedSubscriptionCandi
 
 
 __all__ = [
+    "GMAIL_MAX_CONCURRENCY",
     "GMAIL_RECENT_SYNC_QUERY",
+    "GMAIL_SCAN_MAX_RESULTS",
     "GMAIL_SUBSCRIPTION_QUERY",
     "MONTHS_MAP",
     "_add_months",
@@ -222,6 +227,7 @@ __all__ = [
     "build",
     "extract_gmail_message_fields",
     "fetch_and_scan_gmail",
+    "is_gmail_rate_limit_reason",
     "parse_csv_bytes",
     "parse_gmail_messages",
     "parse_lines_to_candidates",

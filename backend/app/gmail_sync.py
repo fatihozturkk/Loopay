@@ -11,6 +11,7 @@ from .models import GoogleOAuthToken, Notification, Subscription, Workspace
 from .notifications_engine import send_push_notification
 from .schemas import Currency, GmailSyncResponseOut, ParsedSubscriptionCandidateOut
 from .serializers import compute_price_hike, parse_price_history
+from .gmail_pipeline import GMAIL_RECENT_SYNC_MAX_RESULTS
 from .smart_import import GMAIL_RECENT_SYNC_QUERY, fetch_and_scan_gmail
 
 logger = logging.getLogger(__name__)
@@ -100,7 +101,7 @@ def sync_user_gmail_for_hikes(
 
     creds = build_gmail_credentials(token_row, db)
     scanned_count, candidates = fetch_and_scan_gmail(
-        creds, max_results=100, query=GMAIL_RECENT_SYNC_QUERY
+        creds, max_results=GMAIL_RECENT_SYNC_MAX_RESULTS, query=GMAIL_RECENT_SYNC_QUERY
     )
 
     active_subs = db.scalars(
