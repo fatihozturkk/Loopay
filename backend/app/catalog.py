@@ -152,6 +152,22 @@ CATALOG_SERVICES: list[CatalogServiceOut] = [
             CatalogPlanOut(id="tod_superlig", label="Süper Lig", amount=549.00, currency="TRY", billing_cycle="monthly"),
         ],
     ),
+    CatalogServiceOut(
+        id="kick",
+        name="Kick",
+        category="Yayın & Medya",
+        default_cycle="monthly",
+        default_currency="USD",
+        default_amount=4.99,
+        cancel_url="https://kick.com/dashboard/subscriptions",
+        icon_key="kick",
+        brand_color="#53FC18",
+        recommended_for="personal",
+        plans=[
+            CatalogPlanOut(id="kick_web", label="Kanal Aboneliği (Web)", amount=4.99, currency="USD", billing_cycle="monthly"),
+            CatalogPlanOut(id="kick_mobile", label="Kanal Aboneliği (Mobil)", amount=5.99, currency="USD", billing_cycle="monthly"),
+        ],
+    ),
 
     # --- Müzik ---
     CatalogServiceOut(
@@ -654,6 +670,7 @@ CATALOG_ALIASES: dict[str, list[str]] = {
     "gain": ["gain.tv", "gain medya", "gain"],
     "mubi": ["mubi.com", "mubi"],
     "tod": ["todtv", "tod tv", "tod.com"],
+    "kick": ["kick.com", "kick streaming", "kick subscription", "kick live"],
     "spotify": [
         "spotify premium öğrenci",
         "spotify premium ogrenci",
@@ -708,6 +725,7 @@ _BRAND_LOGO_META: dict[str, tuple[str | None, str]] = {
     "gain": (None, "gain.tv"),
     "mubi": (None, "mubi.com"),
     "tod": (None, "todtv.com.tr"),
+    "kick": ("kick", "kick.com"),
     "spotify": ("spotify", "spotify.com"),
     "apple_music": ("applemusic", "music.apple.com"),
     "icloud_plus": ("icloud", "icloud.com"),
@@ -757,6 +775,7 @@ _SENDER_DOMAINS: dict[str, list[str]] = {
     "gain": ["gain.tv", "gainmedya.com"],
     "mubi": ["mubi.com"],
     "tod": ["todtv.com.tr", "digiturk.com.tr"],
+    "kick": ["kick.com"],
     "spotify": ["spotify.com", "spotifymail.com"],
     "apple_music": [],  # Billed via apple.com aggregator receipts
     "icloud_plus": [],  # Billed via apple.com aggregator receipts

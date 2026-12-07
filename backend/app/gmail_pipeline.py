@@ -143,16 +143,17 @@ TEXT_DATE_MDY_RE = re.compile(
     r"\b(?P<mon>[a-zA-ZçğıöşüÇĞİÖŞÜ]+)\s+(?P<d>\d{1,2})(?:,?\s+(?P<y>20\d{2}))?\b"
 )
 
-GMAIL_SCAN_MAX_RESULTS = 60
+GMAIL_SCAN_MAX_RESULTS = 150
 GMAIL_RECENT_SYNC_MAX_RESULTS = 40
 GMAIL_MAX_CONCURRENCY = 4
-GMAIL_BATCH_DELAY_SECONDS = 0.35
+GMAIL_BATCH_DELAY_SECONDS = 0.25
 GMAIL_RETRY_MAX_ATTEMPTS = 4
 GMAIL_RETRY_BASE_DELAY_SECONDS = 1.5
 
 _GMAIL_CORE_BILLING_CLAUSE = (
-    "(fatura OR makbuz OR makbuzun OR abonelik OR yenileme OR deneme "
-    "OR receipt OR invoice OR subscription OR billing OR renewal OR trial)"
+    "(fatura OR makbuz OR makbuzun OR abonelik OR üyelik OR ödeme OR yenileme "
+    "OR iptal OR deneme OR receipt OR invoice OR subscription OR billing "
+    "OR renewal OR cancelled OR trial)"
 )
 
 _GMAIL_KEYWORD_CLAUSE = f"(category:purchases OR {_GMAIL_CORE_BILLING_CLAUSE})"
@@ -161,19 +162,23 @@ _GMAIL_SENDER_CLAUSE = (
     "(from:spotify.com OR from:netflix.com OR from:google.com OR from:apple.com "
     "OR from:amazon OR from:openai.com OR from:anthropic.com OR from:figma.com "
     "OR from:adobe.com OR from:microsoft.com OR from:exxen.com OR from:blutv.com "
-    "OR from:gain.tv)"
+    "OR from:gain.tv OR from:kick.com OR from:stripe.com OR from:paddle.com "
+    "OR from:iyzico.com)"
+)
+
+_GMAIL_NOISE_EXCLUSIONS = (
+    "-category:promotions -category:social -from:insideapple.apple.com "
+    "-trendyol -yemeksepeti -getir -kargo"
 )
 
 GMAIL_SUBSCRIPTION_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social -category:forums) "
-    f"OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE} -category:promotions -category:social -category:forums)) "
-    "-from:insideapple.apple.com newer_than:1y"
+    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE})) "
+    f"{_GMAIL_NOISE_EXCLUSIONS} newer_than:1y"
 )
 
 GMAIL_RECENT_SYNC_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE} -category:promotions -category:social -category:forums) "
-    f"OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE} -category:promotions -category:social -category:forums)) "
-    "-from:insideapple.apple.com newer_than:60d"
+    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE})) "
+    f"{_GMAIL_NOISE_EXCLUSIONS} newer_than:60d"
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -610,6 +615,14 @@ _AGGREGATOR_STRICT_PATTERNS: list[tuple[str, list[re.Pattern[str]]]] = [
     ("gain", [_STRICT_GAIN_DOMAIN_RE, _STRICT_GAIN_CASE_RE]),
     ("mubi", [re.compile(r"\bmubi(?:\.com)?\b", re.I)]),
     ("tod", [re.compile(r"\btod\s*tv\b", re.I), re.compile(r"\btodtv(?:\.com(?:\.tr)?)?\b", re.I), re.compile(r"\btod\s+abonelik\b", re.I)]),
+    (
+        "kick",
+        [
+            re.compile(r"\bkick\.com\b", re.I),
+            re.compile(r"\bkick\s+(?:streaming|subscription|abonelik|channel|kanal)\b", re.I),
+            re.compile(r"\bKick\b(?!\s+(?:off|start|started|starting|back|in|out|up|it)\b)"),
+        ],
+    ),
     (
         "spotify",
         [

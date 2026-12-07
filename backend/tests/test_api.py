@@ -2697,11 +2697,14 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
         GMAIL_SCAN_MAX_RESULTS,
         GMAIL_SUBSCRIPTION_QUERY,
         fetch_and_scan_gmail,
+        parse_gmail_messages,
     )
 
     assert "newer_than:1y" in GMAIL_SUBSCRIPTION_QUERY
     assert "-category:promotions" in GMAIL_SUBSCRIPTION_QUERY
-    assert "-category:forums" in GMAIL_SUBSCRIPTION_QUERY
+    assert "-trendyol" in GMAIL_SUBSCRIPTION_QUERY
+    assert "from:kick.com" in GMAIL_SUBSCRIPTION_QUERY
+    assert "üyelik" in GMAIL_SUBSCRIPTION_QUERY
 
     sleep_calls: list[float] = []
     monkeypatch.setattr("app.gmail_pipeline.time.sleep", lambda s: sleep_calls.append(float(s)))
@@ -2709,8 +2712,37 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
     def _b64(text: str) -> str:
         return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
 
-    # 80 IDs returned by list, but cap must restrict messages.get to GMAIL_SCAN_MAX_RESULTS (60)
-    all_ids = [f"msg-{i}" for i in range(80)]
+    # Single Kick $5.99 receipt parses cleanly with catalog_id='kick'
+    _, kick_candidates = parse_gmail_messages(
+        [
+            {
+                "id": "kick-single-receipt",
+                "snippet": "Your Kick subscription receipt $5.99",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Apple <no_reply@email.apple.com>"},
+                        {"name": "Subject", "value": "Apple'dan gelen faturanız"},
+                        {"name": "Date", "value": "Thu, 26 Nov 2026 10:00:00 +0000"},
+                    ],
+                    "mimeType": "text/plain",
+                    "body": {
+                        "data": _b64(
+                            "Fatura özeti: Kick: Live Streaming (Monthly Subscription) $5.99"
+                        )
+                    },
+                },
+            }
+        ],
+        ref_today=date(2026, 12, 7),
+    )
+    assert len(kick_candidates) == 1
+    assert kick_candidates[0].catalog_id == "kick"
+    assert kick_candidates[0].service_name == "Kick"
+    assert kick_candidates[0].amount == pytest.approx(5.99)
+    assert kick_candidates[0].currency == "USD"
+
+    # GMAIL_SCAN_MAX_RESULTS + 20 IDs returned by list, cap restricts messages.get to GMAIL_SCAN_MAX_RESULTS (150)
+    all_ids = [f"msg-{i}" for i in range(GMAIL_SCAN_MAX_RESULTS + 20)]
     fetched_ids: list[str] = []
     attempts: dict[str, int] = {}
     active_lock = threading.Lock()
@@ -2740,7 +2772,7 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
         def execute(self):
             nonlocal active_count, max_active_seen
             if self._op == "list":
-                return {"messages": [{"id": mid} for mid in all_ids[:GMAIL_SCAN_MAX_RESULTS]]}
+                return {"messages": [{"id": mid} for mid in all_ids]}
 
             assert self._msg_id is not None
             with active_lock:
@@ -2849,5 +2881,20 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
     assert detail == "Gmail tarama hız sınırına takıldı, 1 dakika sonra tekrar deneyin."
     assert "erişim" not in detail.lower()
     assert "reddedildi" not in detail.lower()
+
+    # Background sync skips Gmail API call when user has 0 active subscriptions
+    sync_calls = 0
+
+    def _should_not_scan(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return (0, [])
+
+    monkeypatch.setattr("app.gmail_sync.fetch_and_scan_gmail", _should_not_scan)
+    sync_empty = client.post("/api/import/sync-if-stale", headers=headers)
+    assert sync_empty.status_code == 200
+    assert sync_empty.json()["skipped"] is True
+    assert sync_empty.json()["reason"] == "no_active_subscriptions"
+    assert sync_calls == 0
 
 

@@ -99,16 +99,23 @@ def sync_user_gmail_for_hikes(
                 last_gmail_sync_at=token_row.last_gmail_sync_at,
             )
 
-    creds = build_gmail_credentials(token_row, db)
-    scanned_count, candidates = fetch_and_scan_gmail(
-        creds, max_results=GMAIL_RECENT_SYNC_MAX_RESULTS, query=GMAIL_RECENT_SYNC_QUERY
-    )
-
     active_subs = db.scalars(
         select(Subscription)
         .join(Workspace, Subscription.workspace_id == Workspace.id)
         .where(Workspace.user_id == user_id, Subscription.status == "active")
     ).all()
+    if not active_subs:
+        return GmailSyncResponseOut(
+            synced=False,
+            skipped=True,
+            reason="no_active_subscriptions",
+            last_gmail_sync_at=token_row.last_gmail_sync_at,
+        )
+
+    creds = build_gmail_credentials(token_row, db)
+    scanned_count, candidates = fetch_and_scan_gmail(
+        creds, max_results=GMAIL_RECENT_SYNC_MAX_RESULTS, query=GMAIL_RECENT_SYNC_QUERY
+    )
     ws_types = {
         ws.id: ws.type
         for ws in db.scalars(select(Workspace).where(Workspace.user_id == user_id)).all()
