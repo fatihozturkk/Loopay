@@ -1,0 +1,280 @@
+import json
+import logging
+
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from sqlalchemy.orm import Session
+
+try:
+    from googleapiclient.errors import HttpError
+except ImportError:
+    class HttpError(Exception):  # type: ignore[no-redef]
+        pass
+
+from ..database import get_db
+from ..gmail_sync import sync_user_gmail_for_hikes
+from ..google_oauth import OAuthRefreshError, build_gmail_credentials, has_gmail_scope
+from ..models import User
+from ..schemas import GmailSyncResponseOut, ParseTextRequest, SmartImportParseResponseOut
+from ..security import get_current_user
+from ..smart_import import (
+    fetch_and_scan_gmail,
+    parse_csv_bytes,
+    parse_pdf_bytes,
+    parse_raw_text,
+)
+
+router = APIRouter(prefix="/api/import", tags=["smart-import"])
+logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _extract_google_api_reason(exc: Exception) -> str:
+    raw_bytes: bytes | str | None = None
+    if isinstance(exc, httpx.HTTPStatusError):
+        raw_bytes = exc.response.text
+    elif hasattr(exc, "content"):
+        raw_bytes = getattr(exc, "content")
+
+    if isinstance(raw_bytes, bytes):
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+    else:
+        raw_text = str(raw_bytes or "")
+
+    if raw_text:
+        try:
+            payload = json.loads(raw_text)
+            err = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(err, dict):
+                msg = err.get("message") or ""
+                reasons = [
+                    item.get("reason")
+                    for item in (err.get("errors") or [])
+                    if isinstance(item, dict) and item.get("reason")
+                ]
+                detail_status = err.get("status")
+                tag = ", ".join(reasons) if reasons else (detail_status or "")
+                if tag and msg:
+                    return f"{tag}: {msg}"
+                if msg or tag:
+                    return msg or tag
+        except Exception:
+            return raw_text[:200]
+    return str(exc) or exc.__class__.__name__
+
+
+def _raise_for_gmail_http_error(user_id: str, status_code: int | None, reason: str, exc: Exception) -> None:
+    logger.error("Gmail API error for user %s (status=%s): %s", user_id, status_code, reason)
+    lower = reason.lower()
+    if status_code == 403:
+        if "insufficient" in lower or "scope" in lower:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Gmail okuma izni eksik (missing gmail.readonly scope — {reason}). "
+                    "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
+                ),
+            ) from exc
+        if "accessnotconfigured" in lower or "has not been used" in lower or "disabled" in lower:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Google Cloud projesinde Gmail API etkin değil ({reason}). "
+                    "APIs & Services > Library üzerinden Gmail API'yi aktifleştirin."
+                ),
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Gmail erişimi reddedildi (403: {reason}). Lütfen Google izinlerinizi kontrol edip tekrar bağlanın.",
+        ) from exc
+
+    if status_code == 401:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Gmail erişim belirteci geçersiz veya süresi dolmuş (401: {reason}). Lütfen Google ile tekrar bağlanın.",
+        ) from exc
+
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"Gmail API isteği başarısız oldu ({status_code}: {reason}).",
+    ) from exc
+
+
+@router.post("/parse-text", response_model=SmartImportParseResponseOut)
+def parse_import_text(
+    payload: ParseTextRequest,
+    _: User = Depends(get_current_user),
+) -> SmartImportParseResponseOut:
+    # Strictly processed in memory; raw text is never stored.
+    scanned, candidates = parse_raw_text(payload.text)
+    return SmartImportParseResponseOut(
+        source_type="text",
+        filename=None,
+        total_lines_scanned=scanned,
+        candidates=candidates,
+    )
+
+
+@router.post("/parse-file", response_model=SmartImportParseResponseOut)
+async def parse_import_file(
+    file: UploadFile = File(...),
+    _: User = Depends(get_current_user),
+) -> SmartImportParseResponseOut:
+    filename = (file.filename or "ekstre").strip()
+    lower = filename.lower()
+    if not (lower.endswith(".csv") or lower.endswith(".pdf")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Yalnızca .pdf veya .csv formatındaki ekstre dosyaları desteklenir.",
+        )
+
+    raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Dosya boyutu 10 MB sınırını aşamaz.",
+        )
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Yüklenen dosya boş.",
+        )
+
+    # Strictly processed in memory; uploaded files are never persisted to disk or DB.
+    try:
+        if lower.endswith(".pdf"):
+            scanned, candidates = parse_pdf_bytes(raw_bytes)
+            source_type = "pdf"
+        else:
+            scanned, candidates = parse_csv_bytes(raw_bytes)
+            source_type = "csv"
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Dosya çözümlenemedi: {exc}",
+        ) from exc
+
+    return SmartImportParseResponseOut(
+        source_type=source_type,  # type: ignore[arg-type]
+        filename=filename,
+        total_lines_scanned=scanned,
+        candidates=candidates,
+    )
+
+
+@router.post("/scan-gmail", response_model=SmartImportParseResponseOut)
+def scan_gmail_subscriptions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SmartImportParseResponseOut:
+    token_row = current_user.google_oauth
+    if token_row is None or not token_row.access_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gmail taraması için önce Google hesabınızla giriş yapmalısınız.",
+        )
+
+    if not has_gmail_scope(token_row.scopes):
+        logger.warning(
+            "User %s attempted Gmail scan without gmail.readonly scope (scopes=%r)",
+            current_user.id,
+            token_row.scopes,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Gmail okuma izni eksik (missing gmail.readonly scope). "
+                "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
+            ),
+        )
+
+    # Strictly processed in memory; raw email bodies are never persisted.
+    try:
+        creds = build_gmail_credentials(token_row, db)
+        scanned, candidates = fetch_and_scan_gmail(creds, max_results=200)
+    except OAuthRefreshError as exc:
+        logger.error("Gmail token refresh error for user %s: %s", current_user.id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Google erişim belirteci yenilenemedi (token refresh error: {exc}). Lütfen Google ile tekrar bağlanın.",
+        ) from exc
+    except HttpError as exc:
+        resp_obj = getattr(exc, "resp", None)
+        status_code = getattr(resp_obj, "status", None)
+        _raise_for_gmail_http_error(current_user.id, status_code, _extract_google_api_reason(exc), exc)
+    except httpx.HTTPStatusError as exc:
+        _raise_for_gmail_http_error(
+            current_user.id,
+            exc.response.status_code,
+            _extract_google_api_reason(exc),
+            exc,
+        )
+    except Exception as exc:
+        logger.exception("Unexpected Gmail scan error for user %s", current_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gmail taraması tamamlanamadı: {exc}",
+        ) from exc
+
+    return SmartImportParseResponseOut(
+        source_type="gmail",
+        filename=None,
+        total_lines_scanned=scanned,
+        candidates=candidates,
+    )
+
+
+@router.post("/sync-if-stale", response_model=GmailSyncResponseOut)
+def sync_gmail_if_stale(
+    force: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GmailSyncResponseOut:
+    token_row = current_user.google_oauth
+    if force and (token_row is None or not token_row.access_token):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gmail kontrolü için önce Google hesabınızla bağlanmalısınız.",
+        )
+    if force and token_row is not None and not has_gmail_scope(token_row.scopes):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Gmail okuma izni eksik (missing gmail.readonly scope). "
+                "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
+            ),
+        )
+
+    try:
+        return sync_user_gmail_for_hikes(current_user.id, db, force=force)
+    except OAuthRefreshError as exc:
+        logger.warning("Gmail stale sync refresh failed for user %s: %s", current_user.id, exc)
+        if not force:
+            return GmailSyncResponseOut(synced=False, skipped=True, reason="refresh_error")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Google erişim belirteci yenilenemedi (token refresh error: {exc}). Lütfen Google ile tekrar bağlanın.",
+        ) from exc
+    except HttpError as exc:
+        resp_obj = getattr(exc, "resp", None)
+        status_code = getattr(resp_obj, "status", None)
+        reason = _extract_google_api_reason(exc)
+        if not force:
+            logger.warning("Silent Gmail sync HTTP error for user %s: %s", current_user.id, reason)
+            return GmailSyncResponseOut(synced=False, skipped=True, reason="api_error")
+        _raise_for_gmail_http_error(current_user.id, status_code, reason, exc)
+    except httpx.HTTPStatusError as exc:
+        reason = _extract_google_api_reason(exc)
+        if not force:
+            logger.warning("Silent Gmail sync HTTP error for user %s: %s", current_user.id, reason)
+            return GmailSyncResponseOut(synced=False, skipped=True, reason="api_error")
+        _raise_for_gmail_http_error(current_user.id, exc.response.status_code, reason, exc)
+    except Exception as exc:
+        logger.exception("Gmail stale sync error for user %s", current_user.id)
+        if not force:
+            return GmailSyncResponseOut(synced=False, skipped=True, reason="sync_error")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gmail kontrolü tamamlanamadı: {exc}",
+        ) from exc

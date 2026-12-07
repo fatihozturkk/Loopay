@@ -1,0 +1,278 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  html,
+  body {
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: #f7f5f0;
+    color: #141413;
+    overflow-x: clip;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'lnum' 1;
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #cfc9be transparent;
+}
+
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: #cfc9be;
+  border-radius: 9999px;
+}
+
+.scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes loopReadoutIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes marqueeScroll {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marqueeScroll 34s linear infinite;
+}
+
+.marquee-wrap:hover .animate-marquee {
+  animation-play-state: paused;
+}
+
+@keyframes hikePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 72, 50, 0.35);
+  }
+  65% {
+    box-shadow: 0 0 0 6px rgba(217, 72, 50, 0);
+  }
+}
+
+.animate-hike-pulse {
+  animation: hikePulse 2.4s ease-out infinite;
+}
+
+@keyframes showcaseTabIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes authCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-auth-card {
+  animation: authCardIn 350ms ease-out both;
+}
+
+@keyframes invoiceScanDown {
+  0% {
+    transform: translate3d(0, -50%, 0);
+  }
+  100% {
+    transform: translate3d(0, 0%, 0);
+  }
+}
+
+.animate-invoice-scan-down {
+  animation: invoiceScanDown 21s linear infinite;
+  will-change: transform;
+}
+
+@keyframes botBob {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0);
+  }
+}
+
+.animate-bot-bob {
+  animation: botBob 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes botArmScan {
+  0%,
+  100% {
+    transform: rotate(-10deg);
+  }
+  50% {
+    transform: rotate(8deg);
+  }
+}
+
+.animate-bot-arm {
+  transform-origin: 72px 108px;
+  animation: botArmScan 3s ease-in-out 0.2s infinite;
+  will-change: transform;
+}
+
+@keyframes botBlink {
+  0%,
+  44%,
+  48%,
+  100% {
+    transform: scaleY(1);
+  }
+  46% {
+    transform: scaleY(0.12);
+  }
+}
+
+.animate-bot-blink {
+  transform-origin: 49px 51px;
+  animation: botBlink 6s ease-in-out infinite;
+}
+
+@keyframes barcodeHitFlash {
+  0%,
+  36%,
+  100% {
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.42;
+  }
+}
+
+.animate-barcode-flash {
+  animation: barcodeHitFlash 3s ease-out 0.2s infinite;
+}
+
+@keyframes ledCoralCycle {
+  0%,
+  5.5%,
+  27.5%,
+  34.5%,
+  70.5%,
+  77.5%,
+  100% {
+    opacity: 0;
+  }
+  0.95%,
+  29.52%,
+  72.38% {
+    opacity: 1;
+  }
+}
+
+.animate-led-coral {
+  animation: ledCoralCycle 21s linear infinite;
+}
+
+@keyframes botEyesEmerald {
+  0%,
+  3.5%,
+  28%,
+  33%,
+  71%,
+  76%,
+  100% {
+    opacity: 0;
+  }
+  6.5%,
+  25.5%,
+  36%,
+  68.5%,
+  79%,
+  97.5% {
+    opacity: 0.95;
+  }
+}
+
+.animate-bot-eyes-emerald {
+  animation: botEyesEmerald 21s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .animate-marquee,
+  .animate-hike-pulse,
+  .animate-auth-card,
+  .animate-invoice-scan-down,
+  .animate-bot-bob,
+  .animate-bot-arm,
+  .animate-bot-blink,
+  .animate-bot-eyes-emerald,
+  .animate-led-coral,
+  .animate-barcode-flash {
+    animation: none !important;
+  }
+
+  .animate-invoice-scan-down {
+    transform: translate3d(0, 6px, 0);
+  }
+
+  .animate-bot-arm {
+    transform: rotate(0deg);
+  }
+
+  .animate-bot-eyes-emerald {
+    opacity: 0.95;
+  }
+
+  .animate-led-coral,
+  .animate-barcode-flash {
+    opacity: 0;
+  }
+}

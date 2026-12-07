@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "Loopay",
+    "slug": "loopay",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.loopay.app"
+    },
+    "android": {
+      "package": "com.loopay.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#0F294A"
+      }
+    },
+    "plugins": [
+      "expo-notifications"
+    ]
+  }
+}
