@@ -713,7 +713,7 @@ def test_scan_gmail_mocked_dedup_and_privacy(client: TestClient, monkeypatch):
             assert "category:purchases" in q
             assert "makbuzun" in q
             assert "from:spotify.com" in q
-            assert "newer_than:1y" in q
+            assert "newer_than:120d" in q
             assert pageToken is None
             return _FakeExec({"messages": [{"id": k} for k in fake_messages]})
 
@@ -2700,10 +2700,11 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
         parse_gmail_messages,
     )
 
-    assert "newer_than:1y" in GMAIL_SUBSCRIPTION_QUERY
+    assert "newer_than:120d" in GMAIL_SUBSCRIPTION_QUERY
     assert "-category:promotions" in GMAIL_SUBSCRIPTION_QUERY
     assert "-trendyol" in GMAIL_SUBSCRIPTION_QUERY
     assert "from:kick.com" in GMAIL_SUBSCRIPTION_QUERY
+    assert "from:xbox.com" in GMAIL_SUBSCRIPTION_QUERY
     assert "üyelik" in GMAIL_SUBSCRIPTION_QUERY
 
     sleep_calls: list[float] = []
@@ -2832,6 +2833,50 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
     assert any(d >= 1.5 for d in sleep_calls)
     assert any(d >= 3.0 for d in sleep_calls)
     assert len(candidates) >= 1
+
+    # Graceful partial fallback: if msg-3 persistently rate-limits mid-scan after msg-0..2 succeed,
+    # fetch_and_scan_gmail returns parsed candidates from already-fetched messages instead of raising 429.
+    class _PartialRateLimitExec:
+        def __init__(self, op: str, msg_id: str | None = None):
+            self._op = op
+            self._msg_id = msg_id
+
+        def execute(self):
+            if self._op == "list":
+                return {"messages": [{"id": mid} for mid in ("msg-0", "msg-1", "msg-2", "msg-3")]}
+            if self._msg_id == "msg-3":
+                raise _fake_rate_limit_http_error("msg-3")
+            return {
+                "id": self._msg_id,
+                "snippet": "Netflix aylık fatura 229,99 TL",
+                "payload": {
+                    "headers": [
+                        {"name": "From", "value": "Netflix <info@mailer.netflix.com>"},
+                        {"name": "Subject", "value": "Netflix Faturanız"},
+                        {"name": "Date", "value": "Thu, 03 Dec 2026 10:00:00 +0000"},
+                    ],
+                    "mimeType": "text/plain",
+                    "body": {"data": _b64("Netflix aylık abonelik ödemeniz alındı. Toplam: 229,99 TL")},
+                },
+            }
+
+    class _PartialGmailService:
+        def users(self):
+            return SimpleNamespace(
+                messages=lambda: SimpleNamespace(
+                    list=lambda **kw: _PartialRateLimitExec("list"),
+                    get=lambda userId, id, format: _PartialRateLimitExec("get", id),
+                )
+            )
+
+    monkeypatch.setattr(
+        "app.smart_import.build",
+        lambda api_name, version, credentials, cache_discovery=False: _PartialGmailService(),
+    )
+    partial_scanned, partial_candidates = fetch_and_scan_gmail(object(), max_results=20)
+    assert partial_scanned == 3
+    assert len(partial_candidates) == 1
+    assert partial_candidates[0].service_name == "Netflix"
 
     # Persistent 403 rateLimitExceeded on /api/import/scan-gmail -> HTTP 429 with rate-limit Turkish message
     unique_email = f"gmail_rl_{date.today().isoformat()}_{id(client)}@loopay.app"

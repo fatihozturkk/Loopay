@@ -143,27 +143,33 @@ TEXT_DATE_MDY_RE = re.compile(
     r"\b(?P<mon>[a-zA-ZçğıöşüÇĞİÖŞÜ]+)\s+(?P<d>\d{1,2})(?:,?\s+(?P<y>20\d{2}))?\b"
 )
 
-GMAIL_SCAN_MAX_RESULTS = 150
-GMAIL_RECENT_SYNC_MAX_RESULTS = 40
-GMAIL_MAX_CONCURRENCY = 4
-GMAIL_BATCH_DELAY_SECONDS = 0.25
-GMAIL_RETRY_MAX_ATTEMPTS = 4
+GMAIL_SCAN_MAX_RESULTS = 90
+GMAIL_RECENT_SYNC_MAX_RESULTS = 35
+GMAIL_MAX_CONCURRENCY = 2
+GMAIL_BATCH_DELAY_SECONDS = 0.20
+GMAIL_RETRY_MAX_ATTEMPTS = 3
 GMAIL_RETRY_BASE_DELAY_SECONDS = 1.5
 
-_GMAIL_CORE_BILLING_CLAUSE = (
-    "(fatura OR makbuz OR makbuzun OR abonelik OR üyelik OR ödeme OR yenileme "
+_GMAIL_STRICT_BILLING_CLAUSE = (
+    "(fatura OR makbuz OR makbuzun OR abonelik OR yenileme "
     "OR iptal OR deneme OR receipt OR invoice OR subscription OR billing "
     "OR renewal OR cancelled OR trial)"
 )
 
-_GMAIL_KEYWORD_CLAUSE = f"(category:purchases OR {_GMAIL_CORE_BILLING_CLAUSE})"
+_GMAIL_SENDER_BILLING_CLAUSE = (
+    "(fatura OR makbuz OR makbuzun OR abonelik OR üyelik OR ödeme OR yenileme "
+    "OR iptal OR deneme OR sipariş OR receipt OR invoice OR subscription OR billing "
+    "OR renewal OR cancelled OR trial OR payment)"
+)
+
+_GMAIL_KEYWORD_CLAUSE = f"(category:purchases OR {_GMAIL_STRICT_BILLING_CLAUSE})"
 
 _GMAIL_SENDER_CLAUSE = (
     "(from:spotify.com OR from:netflix.com OR from:google.com OR from:apple.com "
     "OR from:amazon OR from:openai.com OR from:anthropic.com OR from:figma.com "
     "OR from:adobe.com OR from:microsoft.com OR from:exxen.com OR from:blutv.com "
-    "OR from:gain.tv OR from:kick.com OR from:stripe.com OR from:paddle.com "
-    "OR from:iyzico.com)"
+    "OR from:gain.tv OR from:kick.com OR from:xbox.com OR from:stripe.com "
+    "OR from:paddle.com OR from:iyzico.com)"
 )
 
 _GMAIL_NOISE_EXCLUSIONS = (
@@ -172,12 +178,12 @@ _GMAIL_NOISE_EXCLUSIONS = (
 )
 
 GMAIL_SUBSCRIPTION_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE})) "
-    f"{_GMAIL_NOISE_EXCLUSIONS} newer_than:1y"
+    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_SENDER_BILLING_CLAUSE})) "
+    f"{_GMAIL_NOISE_EXCLUSIONS} newer_than:120d"
 )
 
 GMAIL_RECENT_SYNC_QUERY = (
-    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_CORE_BILLING_CLAUSE})) "
+    f"(({_GMAIL_KEYWORD_CLAUSE}) OR ({_GMAIL_SENDER_CLAUSE} {_GMAIL_SENDER_BILLING_CLAUSE})) "
     f"{_GMAIL_NOISE_EXCLUSIONS} newer_than:60d"
 )
 
@@ -2325,6 +2331,39 @@ def _execute_with_backoff(
             time.sleep(delay)
 
 
+def _fetch_messages_in_batches(msg_ids: list[str], fetch_fn) -> list[dict]:
+    """Fetch Gmail messages in small paced batches, keeping partial results if quota hits mid-scan."""
+    raw_messages: list[dict] = []
+    max_workers = min(GMAIL_MAX_CONCURRENCY, len(msg_ids))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for batch_start in range(0, len(msg_ids), GMAIL_MAX_CONCURRENCY):
+            if batch_start > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
+                time.sleep(GMAIL_BATCH_DELAY_SECONDS)
+            batch_ids = msg_ids[batch_start : batch_start + GMAIL_MAX_CONCURRENCY]
+            futures = [pool.submit(fetch_fn, mid) for mid in batch_ids]
+            rate_limit_exc: Exception | None = None
+            for fut in futures:
+                try:
+                    raw_messages.append(fut.result())
+                except Exception as exc:
+                    is_rl, _ = _extract_rate_limit_info(exc)
+                    if is_rl:
+                        if rate_limit_exc is None:
+                            rate_limit_exc = exc
+                    else:
+                        raise
+            if rate_limit_exc is not None:
+                if raw_messages:
+                    logger.warning(
+                        "Gmail rate limit reached after %d/%d messages; parsing fetched messages",
+                        len(raw_messages),
+                        len(msg_ids),
+                    )
+                    break
+                raise rate_limit_exc
+    return raw_messages
+
+
 def fetch_and_scan_gmail(
     credentials, max_results: int = GMAIL_SCAN_MAX_RESULTS, query: str | None = None
 ) -> tuple[int, list[ParsedSubscriptionCandidateOut]]:
@@ -2395,14 +2434,7 @@ def fetch_and_scan_gmail(
                 op_name=f"messages.get({mid})",
             )
 
-        raw_messages: list[dict] = []
-        max_workers = min(GMAIL_MAX_CONCURRENCY, len(msg_ids))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for batch_start in range(0, len(msg_ids), GMAIL_MAX_CONCURRENCY):
-                if batch_start > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
-                    time.sleep(GMAIL_BATCH_DELAY_SECONDS)
-                batch_ids = msg_ids[batch_start : batch_start + GMAIL_MAX_CONCURRENCY]
-                raw_messages.extend(pool.map(_fetch_one_sdk, batch_ids))
+        raw_messages = _fetch_messages_in_batches(msg_ids, _fetch_one_sdk)
         return parse_gmail_messages(raw_messages)
 
     with httpx.Client(
@@ -2457,13 +2489,6 @@ def fetch_and_scan_gmail(
 
             return _execute_with_backoff(_call, op_name=f"messages.get({mid})")
 
-        raw_messages = []
-        max_workers = min(GMAIL_MAX_CONCURRENCY, len(msg_ids))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for batch_start in range(0, len(msg_ids), GMAIL_MAX_CONCURRENCY):
-                if batch_start > 0 and GMAIL_BATCH_DELAY_SECONDS > 0:
-                    time.sleep(GMAIL_BATCH_DELAY_SECONDS)
-                batch_ids = msg_ids[batch_start : batch_start + GMAIL_MAX_CONCURRENCY]
-                raw_messages.extend(pool.map(_fetch_one_httpx, batch_ids))
+        raw_messages = _fetch_messages_in_batches(msg_ids, _fetch_one_httpx)
 
     return parse_gmail_messages(raw_messages)
