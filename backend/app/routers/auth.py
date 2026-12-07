@@ -1,6 +1,6 @@
 import secrets
 from datetime import timezone
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
@@ -121,6 +121,35 @@ def google_auth_status() -> GoogleAuthStatusOut:
     )
 
 
+def _ensure_oauth_consent_params(auth_url: str) -> str:
+    parts = urlsplit(auth_url)
+    query_pairs = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k not in ("prompt", "access_type")
+    ]
+    query_pairs.append(("access_type", "offline"))
+    query_pairs.append(("prompt", "consent"))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_pairs), parts.fragment))
+
+
+def _extract_granted_scopes(token_payload: object, creds: object) -> str:
+    if isinstance(token_payload, dict) and "scope" in token_payload:
+        raw_scope = token_payload.get("scope")
+        if isinstance(raw_scope, str):
+            return " ".join(s for s in raw_scope.split() if s)
+        if isinstance(raw_scope, (list, tuple, set)):
+            return " ".join(str(s).strip() for s in raw_scope if str(s).strip())
+        return ""
+    for attr in ("granted_scopes", "scopes"):
+        val = getattr(creds, attr, None)
+        if isinstance(val, str) and val.strip():
+            return " ".join(s for s in val.split() if s)
+        if isinstance(val, (list, tuple, set)) and val:
+            return " ".join(str(s).strip() for s in val if str(s).strip())
+    return ""
+
+
 @router.get("/google/login")
 def google_login(
     return_to: str | None = Query(default=None),
@@ -150,6 +179,7 @@ def google_login(
         )
         auth_url = auth_url.replace(temp_state, signed_state)
 
+    auth_url = _ensure_oauth_consent_params(auth_url)
     return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
 
 
@@ -183,7 +213,7 @@ def google_callback(
         flow = build_google_flow(state=state)
         if code_verifier:
             flow.code_verifier = code_verifier
-        flow.fetch_token(code=code)
+        token_payload = flow.fetch_token(code=code)
         creds = flow.credentials
         info = fetch_google_userinfo(creds.token)
     except Exception:
@@ -215,9 +245,11 @@ def google_callback(
     normalized_expiry = normalize_expiry_utc_naive(getattr(creds, "expiry", None))
     expiry = normalized_expiry.replace(tzinfo=timezone.utc) if normalized_expiry is not None else None
 
-    scopes_str = " ".join(creds.scopes) if getattr(creds, "scopes", None) else " ".join(GOOGLE_SCOPES)
+    scopes_str = _extract_granted_scopes(token_payload, creds)
     oauth_row = db.get(GoogleOAuthToken, user.id)
-    new_refresh_token = getattr(creds, "refresh_token", None)
+    new_refresh_token = getattr(creds, "refresh_token", None) or (
+        token_payload.get("refresh_token") if isinstance(token_payload, dict) else None
+    )
     if oauth_row is None:
         oauth_row = GoogleOAuthToken(
             user_id=user.id,
@@ -241,11 +273,16 @@ def google_callback(
         db.add(oauth_row)
 
     db.commit()
+    db.refresh(oauth_row)
     db.refresh(user)
 
+    gmail_granted = has_gmail_scope(scopes_str)
     app_token = create_access_token(user.id, user.email)
     params: dict[str, str] = {"oauth_token": app_token}
     if open_import:
         params["open_import"] = "1"
+    if not gmail_granted:
+        params["gmail_scope_missing"] = "1"
+        params["oauth_error"] = "gmail_scope_missing"
     fragment = urlencode(params)
     return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)

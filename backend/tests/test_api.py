@@ -2943,3 +2943,142 @@ def test_gmail_rate_limit_throttling_backoff_and_429_message(client: TestClient,
     assert sync_calls == 0
 
 
+def test_google_oauth_consent_params_overwrite_and_missing_gmail_scope(
+    client: TestClient, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlparse
+
+    from app.database import SessionLocal
+    from app.google_oauth import GMAIL_READONLY_SCOPE, create_oauth_state
+    from app.models import GoogleOAuthToken, User
+
+    # 1. Verify /api/auth/google/login enforces prompt=consent & access_type=offline
+    class _FakeLoginFlow:
+        code_verifier = "pkce-verifier-123"
+
+        def authorization_url(self, **kwargs):
+            return (
+                "https://accounts.google.com/o/oauth2/auth?client_id=test&state="
+                + str(kwargs.get("state", "")),
+                kwargs.get("state"),
+            )
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "real-test-client.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "real-test-secret")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.routers.auth.build_google_flow", lambda state=None: _FakeLoginFlow())
+
+    try:
+        login_resp = client.get(
+            "/api/auth/google/login?return_to=http://localhost:5174&open_import=1",
+            follow_redirects=False,
+        )
+        assert login_resp.status_code == 302
+        auth_query = parse_qs(urlparse(login_resp.headers["location"]).query)
+        assert auth_query["prompt"] == ["consent"]
+        assert auth_query["access_type"] == ["offline"]
+    finally:
+        monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+        monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+        get_settings.cache_clear()
+
+    # 2. Callback when user unchecks gmail.readonly -> saves scopes without gmail.readonly + signals gmail_scope_missing
+    oauth_email = f"oauth_consent_{date.today().isoformat()}_{id(client)}@loopay.app"
+
+    class _NoScopeFlow:
+        def __init__(self):
+            self.code_verifier = None
+            self.credentials = SimpleNamespace(
+                token="access-token-no-gmail",
+                refresh_token="refresh-token-1",
+                expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                scopes=["openid", "email", "profile", GMAIL_READONLY_SCOPE],
+            )
+
+        def fetch_token(self, code):
+            return {
+                "access_token": "access-token-no-gmail",
+                "refresh_token": "refresh-token-1",
+                "scope": "openid https://www.googleapis.com/auth/userinfo.email",
+            }
+
+    monkeypatch.setattr("app.routers.auth.build_google_flow", lambda state=None: _NoScopeFlow())
+    monkeypatch.setattr(
+        "app.routers.auth.fetch_google_userinfo",
+        lambda token: {
+            "email": oauth_email,
+            "name": "Consent Tester",
+            "sub": "google-sub-consent-1",
+            "picture": "https://lh3.googleusercontent.com/a/consent1",
+        },
+    )
+
+    state1 = create_oauth_state(return_to="http://localhost:5174", open_import=True)
+    cb1 = client.get(
+        f"/api/auth/google/callback?code=code-no-gmail&state={state1}",
+        follow_redirects=False,
+    )
+    assert cb1.status_code == 302
+    frag1 = parse_qs(urlparse(cb1.headers["location"]).fragment)
+    assert "oauth_token" in frag1
+    assert frag1.get("gmail_scope_missing") == ["1"]
+    assert frag1.get("oauth_error") == ["gmail_scope_missing"]
+    assert frag1.get("open_import") == ["1"]
+
+    app_token1 = frag1["oauth_token"][0]
+    me1 = client.get("/api/auth/me", headers={"Authorization": f"Bearer {app_token1}"})
+    assert me1.status_code == 200
+    assert me1.json()["gmail_connected"] is False
+
+    # 3. Reconnect with gmail.readonly granted -> overwrites access_token, refresh_token & scopes
+    class _FullScopeFlow:
+        def __init__(self):
+            self.code_verifier = None
+            self.credentials = SimpleNamespace(
+                token="access-token-with-gmail",
+                refresh_token="refresh-token-2",
+                expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                scopes=["openid", "email", GMAIL_READONLY_SCOPE],
+            )
+
+        def fetch_token(self, code):
+            return {
+                "access_token": "access-token-with-gmail",
+                "refresh_token": "refresh-token-2",
+                "scope": f"openid https://www.googleapis.com/auth/userinfo.email {GMAIL_READONLY_SCOPE}",
+            }
+
+    monkeypatch.setattr("app.routers.auth.build_google_flow", lambda state=None: _FullScopeFlow())
+    state2 = create_oauth_state(return_to="http://localhost:5174", open_import=True)
+    cb2 = client.get(
+        f"/api/auth/google/callback?code=code-with-gmail&state={state2}",
+        follow_redirects=False,
+    )
+    assert cb2.status_code == 302
+    frag2 = parse_qs(urlparse(cb2.headers["location"]).fragment)
+    assert "oauth_token" in frag2
+    assert "gmail_scope_missing" not in frag2
+    assert "oauth_error" not in frag2
+
+    app_token2 = frag2["oauth_token"][0]
+    me2 = client.get("/api/auth/me", headers={"Authorization": f"Bearer {app_token2}"})
+    assert me2.status_code == 200
+    assert me2.json()["gmail_connected"] is True
+
+    db = SessionLocal()
+    try:
+        user_row = db.query(User).filter(User.email == oauth_email).one()
+        tok_row = db.get(GoogleOAuthToken, user_row.id)
+        assert tok_row is not None
+        assert tok_row.access_token == "access-token-with-gmail"
+        assert tok_row.refresh_token == "refresh-token-2"
+        assert GMAIL_READONLY_SCOPE in tok_row.scopes
+    finally:
+        db.close()
+
+
+

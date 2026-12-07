@@ -33,7 +33,12 @@ import {
   type SubscriptionStatus,
 } from '@loopay/shared';
 import { useAuth } from '../context/AuthContext';
-import { formatGmailScanError } from '../lib/gmailErrors';
+import {
+  GMAIL_CONSENT_CHECKBOX_HINT,
+  GMAIL_PERMISSION_MISSING_MESSAGE,
+  formatGmailScanError,
+  isGmailPermissionError,
+} from '../lib/gmailErrors';
 import { useToast } from '../context/ToastContext';
 import { ServiceLogo } from './ServiceLogo';
 import { SharedPlanControl } from './SharedPlanControl';
@@ -139,7 +144,15 @@ export function AddSubscriptionModal({
   onClose: () => void;
   onCreated: () => Promise<void> | void;
 }) {
-  const { api, user, activeWorkspace, googleConfigured, startGoogleLogin } = useAuth();
+  const {
+    api,
+    user,
+    activeWorkspace,
+    googleConfigured,
+    gmailScopeMissing,
+    setGmailScopeMissing,
+    startGoogleLogin,
+  } = useAuth();
   const { showToast } = useToast();
 
   const [activeTab, setActiveTab] = useState<AddModalTab>(initialTab);
@@ -162,6 +175,7 @@ export function AddSubscriptionModal({
   const [parsedFilename, setParsedFilename] = useState<string | null>(null);
   const [scannedLinesCount, setScannedLinesCount] = useState<number | null>(null);
   const [candidates, setCandidates] = useState<ReviewCandidate[]>([]);
+  const [gmailPermissionError, setGmailPermissionError] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tab 3: Manual entry
@@ -193,6 +207,7 @@ export function AddSubscriptionModal({
     setCandidates([]);
     setParsedFilename(null);
     setScannedLinesCount(null);
+    setGmailPermissionError(false);
     api
       .listCatalog({ workspace_type: activeWorkspace.type })
       .then(setCatalog)
@@ -404,8 +419,10 @@ export function AddSubscriptionModal({
 
   const handleScanGmail = async () => {
     setParsing(true);
+    setGmailPermissionError(false);
     try {
       const res = await api.scanGmail();
+      setGmailScopeMissing(false);
       setParsedFilename('Gmail Satın Almalar (Son 365 Gün)');
       setScannedLinesCount(res.total_lines_scanned);
       setCandidates(mapParsedCandidates(res.candidates));
@@ -415,6 +432,10 @@ export function AddSubscriptionModal({
         showToast(`Gmail taramasında ${res.candidates.length} abonelik tespit edildi.`);
       }
     } catch (err) {
+      if (isGmailPermissionError(err)) {
+        setGmailPermissionError(true);
+        setGmailScopeMissing(true);
+      }
       showToast(formatGmailScanError(err, 'Gmail taranamadı.'), 'error');
     } finally {
       setParsing(false);
@@ -979,7 +1000,32 @@ export function AddSubscriptionModal({
                     </div>
                   </div>
 
-                  {user?.gmail_connected ? (
+                  {gmailPermissionError || gmailScopeMissing ? (
+                    <div className="space-y-2.5 rounded-xl border border-[#F0C7BE] bg-[#FDF4F2] px-4 py-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-extrabold text-[#B93824]">
+                            Gmail okuma izni eksik
+                          </p>
+                          <p className="mt-0.5 text-xs leading-relaxed text-[#7F2A1D]">
+                            {GMAIL_PERMISSION_MISSING_MESSAGE}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!googleConfigured}
+                          onClick={() => startGoogleLogin({ openImport: true })}
+                          className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-[#0B5D47] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-[#084736] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          Gmail&apos;i Yeniden Bağla
+                        </button>
+                      </div>
+                      <p className="text-[11px] font-medium text-[#7F2A1D]">
+                        {GMAIL_CONSENT_CHECKBOX_HINT}
+                      </p>
+                    </div>
+                  ) : user?.gmail_connected ? (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#CBE0D8] bg-[#EAF3F0]/55 px-4 py-3">
                       <p className="text-xs font-medium text-[#0B5D47]">
                         Salt okunur Gmail bağlantınız hazır. Satın alma ve abonelik makbuzlarını
@@ -996,21 +1042,28 @@ export function AddSubscriptionModal({
                       </button>
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E7E3DA] bg-[#FAF8F4] px-4 py-3">
-                      <p className="text-xs text-[#64625D]">
-                        {googleConfigured
-                          ? 'Gmail kutunuzu taramak için Google hesabınızla salt okunur izin verin.'
-                          : 'Google OAuth henüz yapılandırılmadı (backend/.env içine GOOGLE_CLIENT_ID ekleyin).'}
-                      </p>
-                      <button
-                        type="button"
-                        disabled={!googleConfigured}
-                        onClick={() => startGoogleLogin({ openImport: true })}
-                        className="inline-flex items-center gap-2 rounded-xl bg-[#0B5D47] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-[#084736] disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <Mail className="h-3.5 w-3.5" />
-                        Google ile Bağlan ve Tara
-                      </button>
+                    <div className="space-y-2 rounded-xl border border-[#E7E3DA] bg-[#FAF8F4] px-4 py-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs text-[#64625D]">
+                          {googleConfigured
+                            ? 'Gmail kutunuzu taramak için Google hesabınızla salt okunur izin verin.'
+                            : 'Google OAuth henüz yapılandırılmadı (backend/.env içine GOOGLE_CLIENT_ID ekleyin).'}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={!googleConfigured}
+                          onClick={() => startGoogleLogin({ openImport: true })}
+                          className="inline-flex items-center gap-2 rounded-xl bg-[#0B5D47] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-[#084736] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          Google ile Bağlan ve Tara
+                        </button>
+                      </div>
+                      {googleConfigured && (
+                        <p className="text-[11px] text-[#64625D] sm:text-right">
+                          {GMAIL_CONSENT_CHECKBOX_HINT}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>

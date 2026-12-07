@@ -192,8 +192,11 @@ class _HttpGoogleFlow:
         if payload.get("expires_in"):
             now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
             expiry = now_naive + timedelta(seconds=int(payload["expires_in"]))
-        scope_str = payload.get("scope") or ""
-        scopes = [s for s in scope_str.split() if s] or list(self.scopes)
+        if "scope" in payload:
+            scope_str = payload.get("scope") or ""
+            scopes = [s for s in scope_str.split() if s]
+        else:
+            scopes = list(self.scopes)
         self.credentials = _HttpCredentials(
             token=payload["access_token"],
             refresh_token=payload.get("refresh_token"),

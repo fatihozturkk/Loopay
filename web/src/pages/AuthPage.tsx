@@ -685,7 +685,11 @@ export function AuthPage({ initialMode = 'login', onNavigateHome }: AuthPageProp
               {/* OAuth Error Banner */}
               {oauthError && (
                 <div className="mb-4 p-3 rounded-xl bg-[#FDF0ED] border border-[#D94832]/25 flex items-start justify-between gap-2 text-[12.5px] text-[#B93824]">
-                  <span>{oauthError}</span>
+                  <span>
+                    {oauthError === 'gmail_scope_missing'
+                      ? 'Gmail okuma izni verilmedi. Açılacak Google ekranında e-posta okuma kutucuğunu işaretleyip tekrar deneyin.'
+                      : oauthError}
+                  </span>
                   <button
                     type="button"
                     onClick={clearOauthError}

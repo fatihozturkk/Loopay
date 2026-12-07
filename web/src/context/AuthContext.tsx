@@ -21,6 +21,7 @@ interface AuthContextValue {
   theme: ThemeMode;
   googleConfigured: boolean;
   oauthError: string | null;
+  gmailScopeMissing: boolean;
   pendingOpenSmartImport: boolean;
   setTheme: (mode: ThemeMode) => void;
   setActiveWorkspaceType: (type: WorkspaceType) => void;
@@ -28,6 +29,8 @@ interface AuthContextValue {
   loginDemo: () => Promise<void>;
   startGoogleLogin: (options?: { openImport?: boolean }) => void;
   clearOauthError: () => void;
+  setGmailScopeMissing: (missing: boolean) => void;
+  clearGmailScopeMissing: () => void;
   clearPendingOpenSmartImport: () => void;
   refreshWorkspaces: () => Promise<void>;
   updateActiveWorkspace: (patch: WorkspaceUpdate) => Promise<Workspace | null>;
@@ -54,6 +57,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [googleConfigured, setGoogleConfigured] = useState<boolean>(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  const [gmailScopeMissing, setGmailScopeMissing] = useState<boolean>(false);
   const [pendingOpenSmartImport, setPendingOpenSmartImport] = useState<boolean>(false);
   const [theme, setThemeState] = useState<ThemeMode>('light');
 
@@ -86,13 +90,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const oauthToken = hashParams.get('oauth_token');
       const err = hashParams.get('oauth_error');
       const openImport = hashParams.get('open_import');
-      if (oauthToken || err || openImport) {
+      const scopeMissingFlag =
+        hashParams.get('gmail_scope_missing') === '1' || err === 'gmail_scope_missing';
+      if (oauthToken || err || openImport || scopeMissingFlag) {
         if (oauthToken) {
           localStorage.setItem(TOKEN_KEY, oauthToken);
           setToken(oauthToken);
         }
-        if (err) {
-          setOauthError(err);
+        if (scopeMissingFlag) {
+          setGmailScopeMissing(true);
+          if (!oauthToken && err) {
+            setOauthError(err);
+          }
+        } else {
+          setGmailScopeMissing(false);
+          if (err) {
+            setOauthError(err);
+          }
         }
         if (openImport === '1') {
           setPendingOpenSmartImport(true);
@@ -112,6 +126,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const [me, ws] = await Promise.all([api.me(), api.listWorkspaces()]);
       setUser(me);
       setWorkspaces(ws);
+      if (me.gmail_connected) {
+        setGmailScopeMissing(false);
+      }
     } catch (err) {
       if (err instanceof LoopayApiError && err.status === 401) {
         localStorage.removeItem(TOKEN_KEY);
@@ -185,6 +202,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const clearOauthError = useCallback(() => setOauthError(null), []);
+  const clearGmailScopeMissing = useCallback(() => setGmailScopeMissing(false), []);
   const clearPendingOpenSmartImport = useCallback(() => setPendingOpenSmartImport(false), []);
 
   const logout = useCallback(() => {
@@ -193,6 +211,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(null);
     setUser(null);
     setWorkspaces([]);
+    setGmailScopeMissing(false);
     setPendingOpenSmartImport(false);
   }, [api]);
 
@@ -209,6 +228,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         theme,
         googleConfigured,
         oauthError,
+        gmailScopeMissing,
         pendingOpenSmartImport,
         setTheme,
         setActiveWorkspaceType,
@@ -216,6 +236,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loginDemo,
         startGoogleLogin,
         clearOauthError,
+        setGmailScopeMissing,
+        clearGmailScopeMissing,
         clearPendingOpenSmartImport,
         refreshWorkspaces,
         updateActiveWorkspace,

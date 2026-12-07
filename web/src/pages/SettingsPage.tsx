@@ -21,6 +21,10 @@ import type {
 } from '@loopay/shared';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import {
+  GMAIL_CONSENT_CHECKBOX_HINT,
+  GMAIL_PERMISSION_MISSING_MESSAGE,
+} from '../lib/gmailErrors';
 
 export function SettingsPage({
   onRefresh,
@@ -37,7 +41,16 @@ export function SettingsPage({
   onManualSync?: () => Promise<void> | void;
   onOpenGmailScan?: () => void;
 }) {
-  const { api, user, activeWorkspace, updateActiveWorkspace, logout } = useAuth();
+  const {
+    api,
+    user,
+    activeWorkspace,
+    googleConfigured,
+    gmailScopeMissing,
+    startGoogleLogin,
+    updateActiveWorkspace,
+    logout,
+  } = useAuth();
   const { showToast } = useToast();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -283,6 +296,33 @@ export function SettingsPage({
               {syncingGmail ? 'Taranıyor...' : 'Şimdi Tara'}
             </button>
           </div>
+
+          {(gmailScopeMissing || (!user?.gmail_connected && googleConfigured)) && (
+            <div className="mt-4 space-y-2 rounded-xl border border-[#F0C7BE] bg-[#FDF4F2] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-extrabold text-[#B93824]">
+                    {gmailScopeMissing ? 'Gmail okuma izni eksik' : 'Gmail bağlantısı eksik'}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[#7F2A1D]">
+                    {GMAIL_PERMISSION_MISSING_MESSAGE}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!googleConfigured}
+                  onClick={() => startGoogleLogin({ openImport: true })}
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-[#0B5D47] px-3.5 py-2 text-xs font-bold text-white transition hover:bg-[#084736] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Mail className="h-3.5 w-3.5" />
+                  Gmail&apos;i Yeniden Bağla
+                </button>
+              </div>
+              <p className="text-[11px] font-medium text-[#7F2A1D]">
+                {GMAIL_CONSENT_CHECKBOX_HINT}
+              </p>
+            </div>
+          )}
         </div>
 
         {/* Privacy & Trust Guarantee */}

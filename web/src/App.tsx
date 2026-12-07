@@ -14,7 +14,11 @@ import { Sidebar, type WebTab } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, useToast } from './context/ToastContext';
-import { formatGmailScanError } from './lib/gmailErrors';
+import {
+  GMAIL_PERMISSION_MISSING_MESSAGE,
+  formatGmailScanError,
+  isGmailPermissionError,
+} from './lib/gmailErrors';
 import { AuthPage } from './pages/AuthPage';
 import { CalendarPage } from './pages/CalendarPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -40,6 +44,8 @@ function LoopayShell() {
     activeWorkspace,
     loading,
     oauthError,
+    gmailScopeMissing,
+    setGmailScopeMissing,
     pendingOpenSmartImport,
     clearPendingOpenSmartImport,
   } = useAuth();
@@ -95,6 +101,7 @@ function LoopayShell() {
   const [addModalTab, setAddModalTab] = useState<AddModalTab>('quick');
   const [editingSub, setEditingSub] = useState<Subscription | null>(null);
   const autoSyncedUserRef = useRef<string | null>(null);
+  const scopeWarningShownRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (user && pendingOpenSmartImport) {
@@ -103,6 +110,17 @@ function LoopayShell() {
       clearPendingOpenSmartImport();
     }
   }, [user, pendingOpenSmartImport, clearPendingOpenSmartImport]);
+
+  useEffect(() => {
+    if (!user || !gmailScopeMissing) {
+      scopeWarningShownRef.current = false;
+      return;
+    }
+    if (!scopeWarningShownRef.current) {
+      scopeWarningShownRef.current = true;
+      showToast(GMAIL_PERMISSION_MISSING_MESSAGE, 'error');
+    }
+  }, [user, gmailScopeMissing, showToast]);
 
   const refreshNotifications = useCallback(async () => {
     if (!user) return;
@@ -191,11 +209,16 @@ function LoopayShell() {
         showToast('Son 30 günlük satın almalar kontrol edildi, yeni zam bulunamadı.');
       }
     } catch (err) {
+      if (isGmailPermissionError(err)) {
+        setGmailScopeMissing(true);
+        setAddModalTab('smart_import');
+        setAddModalOpen(true);
+      }
       showToast(formatGmailScanError(err, 'Gmail kontrolü başarısız.'), 'error');
     } finally {
       setSyncingGmail(false);
     }
-  }, [api, refreshNotifications, refreshData, showToast]);
+  }, [api, refreshNotifications, refreshData, setGmailScopeMissing, showToast]);
 
   const navigateToPriceHikes = useCallback(() => {
     setInsightsScrollTarget('zam-dedektoru');
