@@ -61,8 +61,8 @@ def _extract_google_api_reason(exc: Exception) -> str:
                 if msg or tag:
                     return msg or tag
         except Exception:
-            return raw_text[:200]
-    return str(exc) or exc.__class__.__name__
+            return exc.__class__.__name__
+    return exc.__class__.__name__
 
 
 def _raise_for_gmail_http_error(user_id: str, status_code: int | None, reason: str, exc: Exception) -> None:
@@ -218,10 +218,10 @@ def scan_gmail_subscriptions(
             exc,
         )
     except Exception as exc:
-        logger.exception("Unexpected Gmail scan error for user %s", current_user.id)
+        logger.error("Unexpected Gmail scan error for user %s (%s)", current_user.id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Gmail taraması tamamlanamadı: {exc}",
+            detail="Gmail taraması tamamlanamadı. Lütfen daha sonra tekrar deneyin.",
         ) from exc
 
     return SmartImportParseResponseOut(
@@ -290,10 +290,10 @@ def sync_gmail_if_stale(
             )
         _raise_for_gmail_http_error(current_user.id, exc.response.status_code, reason, exc)
     except Exception as exc:
-        logger.exception("Gmail stale sync error for user %s", current_user.id)
+        logger.error("Gmail stale sync error for user %s (%s)", current_user.id, type(exc).__name__)
         if not force:
             return GmailSyncResponseOut(synced=False, skipped=True, reason="sync_error")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Gmail kontrolü tamamlanamadı: {exc}",
+            detail="Gmail kontrolü tamamlanamadı. Lütfen daha sonra tekrar deneyin.",
         ) from exc

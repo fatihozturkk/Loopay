@@ -1833,18 +1833,10 @@ def stage4_aggregate_candidates(
     today: date,
     total_fetched: int,
     skipped_reasons: Counter[str],
-    skipped_samples: list[dict[str, str]],
+    skipped_samples: list[dict[str, str]] | None = None,
 ) -> tuple[int, list[ParsedSubscriptionCandidateOut]]:
-    def _record_skip(reason: str, domain_val: str, subj_val: str) -> None:
+    def _record_skip(reason: str, _domain_val: str = "", _subj_val: str = "") -> None:
         skipped_reasons[reason] += 1
-        if len(skipped_samples) < 25:
-            skipped_samples.append(
-                {
-                    "reason": reason,
-                    "sender_domain": domain_val or "unknown",
-                    "subject": (subj_val or "")[:80],
-                }
-            )
 
     by_merchant: dict[tuple[str, str], list[ParsedGmailEvent]] = {}
     for ev in events:
@@ -2133,11 +2125,10 @@ def stage4_aggregate_candidates(
 
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     logger.info(
-        "Gmail scan summary: fetched_count=%d parsed_count=%d skipped_reasons=%s skipped_samples=%s",
+        "Gmail scan summary: fetched_count=%d parsed_count=%d skipped_reasons=%s",
         total_fetched,
         len(candidates),
         dict(skipped_reasons),
-        skipped_samples,
     )
     return total_fetched, [pair[1] for pair in candidates]
 
@@ -2147,19 +2138,10 @@ def parse_gmail_messages(
 ) -> tuple[int, list[ParsedSubscriptionCandidateOut]]:
     today = ref_today or date.today()
     skipped_reasons: Counter[str] = Counter()
-    skipped_samples: list[dict[str, str]] = []
     parsed_events: list[ParsedGmailEvent] = []
 
-    def _record_skip(reason: str, domain_val: str, subj_val: str) -> None:
+    def _record_skip(reason: str, _domain_val: str = "", _subj_val: str = "") -> None:
         skipped_reasons[reason] += 1
-        if len(skipped_samples) < 25:
-            skipped_samples.append(
-                {
-                    "reason": reason,
-                    "sender_domain": domain_val or "unknown",
-                    "subject": (subj_val or "")[:80],
-                }
-            )
 
     for raw_msg in messages:
         fields = extract_gmail_message_fields(raw_msg)
@@ -2232,7 +2214,6 @@ def parse_gmail_messages(
         today,
         len(messages),
         skipped_reasons,
-        skipped_samples,
     )
 
 
@@ -2431,7 +2412,7 @@ def fetch_and_scan_gmail(
                     .get(userId="me", id=mid, format="full")
                     .execute()
                 ),
-                op_name=f"messages.get({mid})",
+                op_name="messages.get",
             )
 
         raw_messages = _fetch_messages_in_batches(msg_ids, _fetch_one_sdk)
@@ -2487,7 +2468,7 @@ def fetch_and_scan_gmail(
                 res.raise_for_status()
                 return res.json()
 
-            return _execute_with_backoff(_call, op_name=f"messages.get({mid})")
+            return _execute_with_backoff(_call, op_name="messages.get")
 
         raw_messages = _fetch_messages_in_batches(msg_ids, _fetch_one_httpx)
 

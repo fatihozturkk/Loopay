@@ -1923,8 +1923,11 @@ def test_gmail_turkish_receipts_html_pagination_and_diagnostic_logging(monkeypat
     assert "no_amount_found" in log_msg
     assert "unknown_merchant" in log_msg
     assert "duplicate" in log_msg
-    assert "notion.so" in log_msg
-    assert "Faturanız hazır" in log_msg
+    assert "skipped_samples" not in log_msg
+    assert "notion.so" not in log_msg
+    assert "Faturanız hazır" not in log_msg
+    assert "sender@gmail.com" not in log_msg
+    assert "Makbuz örneği" not in log_msg
     assert secret_body_marker not in log_msg
 
     # 3. Verify multi-page nextPageToken pagination up to cap in fetch_and_scan_gmail

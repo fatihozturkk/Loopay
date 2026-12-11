@@ -228,7 +228,9 @@ def run_daily_gmail_hike_sync() -> None:
             except Exception as exc:
                 db.rollback()
                 logger.warning(
-                    "Daily Gmail sync failed for user %s: %s", row.user_id, exc
+                    "Daily Gmail sync failed for user %s (%s)",
+                    row.user_id,
+                    type(exc).__name__,
                 )
     finally:
         db.close()
