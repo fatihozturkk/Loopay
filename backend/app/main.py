@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
@@ -14,6 +16,7 @@ logging.getLogger("app").setLevel(logging.INFO)
 from .config import get_settings
 from .database import Base, SessionLocal, engine
 from .gmail_sync import run_daily_gmail_hike_sync
+from .models import ConnectedEmailAccount, GoogleOAuthToken, User
 from .routers import (
     analytics,
     auth,
@@ -49,6 +52,8 @@ def _ensure_schema_columns() -> None:
             )
         if "trial_end_date" not in sub_cols:
             stmts.append("ALTER TABLE subscriptions ADD COLUMN trial_end_date DATE")
+        if "source_email" not in sub_cols:
+            stmts.append("ALTER TABLE subscriptions ADD COLUMN source_email VARCHAR(255)")
 
     if "google_oauth_tokens" in table_names:
         oauth_cols = {col["name"] for col in inspector.get_columns("google_oauth_tokens")}
@@ -82,6 +87,45 @@ def _ensure_schema_columns() -> None:
                 conn.execute(text(sql))
 
 
+def _backfill_connected_email_accounts(db: Session) -> int:
+    rows = db.execute(
+        select(GoogleOAuthToken, User)
+        .join(User, GoogleOAuthToken.user_id == User.id)
+    ).all()
+    migrated = 0
+    for token_row, user_row in rows:
+        if not token_row.access_token:
+            continue
+        norm_email = (user_row.email or "").strip().lower()
+        if not norm_email:
+            continue
+        existing = db.scalar(
+            select(ConnectedEmailAccount).where(
+                ConnectedEmailAccount.user_id == user_row.id,
+                ConnectedEmailAccount.email == norm_email,
+            )
+        )
+        if existing is not None:
+            continue
+        db.add(
+            ConnectedEmailAccount(
+                user_id=user_row.id,
+                provider="gmail",
+                email=norm_email,
+                access_token=token_row.access_token,
+                refresh_token=token_row.refresh_token,
+                token_expiry=token_row.token_expiry,
+                scopes=token_row.scopes or "",
+            )
+        )
+        try:
+            db.commit()
+            migrated += 1
+        except IntegrityError:
+            db.rollback()
+    return migrated
+
+
 async def _scheduled_gmail_hike_job() -> None:
     await asyncio.to_thread(run_daily_gmail_hike_sync)
 
@@ -92,6 +136,7 @@ async def lifespan(_: FastAPI):
     _ensure_schema_columns()
     db = SessionLocal()
     try:
+        _backfill_connected_email_accounts(db)
         seed_demo_data(db)
     finally:
         db.close()

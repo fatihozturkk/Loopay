@@ -189,6 +189,7 @@ def serialize_subscription(sub: Subscription, today: date | None = None) -> Subs
         price_changed_at=sub.price_changed_at,
         price_history=parse_price_history(sub.price_history),
         price_hike=price_hike,
+        source_email=getattr(sub, "source_email", None),
         amount_try=amount_try,
         monthly_equivalent_try=monthly_try,
         days_until_renewal=days_left,

@@ -4,6 +4,7 @@ import type {
   BulkSubscriptionCreateRequest,
   BulkSubscriptionCreateResponse,
   CatalogService,
+  ConnectedEmailAccount,
   DevicePushTokenOut,
   DevicePushTokenRegister,
   FeedbackCreate,
@@ -11,6 +12,7 @@ import type {
   FxRates,
   GmailSyncResponse,
   GoogleAuthStatus,
+  GoogleLinkUrlResponse,
   ImportResult,
   NotificationItem,
   NotificationPreferences,
@@ -138,6 +140,27 @@ export class LoopayApiClient {
     return this.request<GoogleAuthStatus>('/api/auth/google/status');
   }
 
+  listGoogleAccounts(): Promise<ConnectedEmailAccount[]> {
+    return this.request<ConnectedEmailAccount[]>('/api/auth/google/accounts');
+  }
+
+  getGoogleLinkUrl(params?: {
+    returnTo?: string;
+    openImport?: boolean;
+  }): Promise<GoogleLinkUrlResponse> {
+    const query = new URLSearchParams({ format: 'json' });
+    if (params?.returnTo) query.set('return_to', params.returnTo);
+    if (params?.openImport) query.set('open_import', '1');
+    return this.request<GoogleLinkUrlResponse>(`/api/auth/google/link?${query.toString()}`);
+  }
+
+  deleteGoogleAccount(accountId: string): Promise<{ ok: boolean; deleted_id: string }> {
+    return this.request<{ ok: boolean; deleted_id: string }>(
+      `/api/auth/google/accounts/${encodeURIComponent(accountId)}`,
+      { method: 'DELETE' }
+    );
+  }
+
   // Workspaces
   listWorkspaces(): Promise<Workspace[]> {
     return this.request<Workspace[]>('/api/workspaces');
@@ -205,8 +228,9 @@ export class LoopayApiClient {
     });
   }
 
-  scanGmail(): Promise<SmartImportParseResponse> {
-    return this.request<SmartImportParseResponse>('/api/import/scan-gmail', {
+  scanGmail(accountId?: string): Promise<SmartImportParseResponse> {
+    const qs = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
+    return this.request<SmartImportParseResponse>(`/api/import/scan-gmail${qs}`, {
       method: 'POST',
     });
   }

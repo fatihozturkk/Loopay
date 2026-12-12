@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -33,6 +33,9 @@ class User(Base):
     google_oauth: Mapped["GoogleOAuthToken | None"] = relationship(
         "GoogleOAuthToken", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
+    connected_email_accounts: Mapped[list["ConnectedEmailAccount"]] = relationship(
+        "ConnectedEmailAccount", back_populates="user", cascade="all, delete-orphan"
+    )
     notifications: Mapped[list["Notification"]] = relationship(
         "Notification", back_populates="user", cascade="all, delete-orphan"
     )
@@ -62,6 +65,30 @@ class GoogleOAuthToken(Base):
     )
 
     user: Mapped["User"] = relationship("User", back_populates="google_oauth")
+
+
+class ConnectedEmailAccount(Base):
+    __tablename__ = "connected_email_accounts"
+    __table_args__ = (
+        UniqueConstraint("user_id", "email", name="uq_connected_email_accounts_user_email"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), default="gmail", nullable=False)
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    access_token: Mapped[str] = mapped_column(Text, nullable=False)
+    refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    token_expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scopes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User", back_populates="connected_email_accounts")
 
 
 class Workspace(Base):
@@ -112,6 +139,7 @@ class Subscription(Base):
     previous_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     price_changed_at: Mapped[date | None] = mapped_column(Date, nullable=True)
     price_history: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False

@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import {
   LoopayApiClient,
   LoopayApiError,
+  type ConnectedEmailAccount,
   type User,
   type Workspace,
   type WorkspaceType,
@@ -22,15 +23,21 @@ interface AuthContextValue {
   googleConfigured: boolean;
   oauthError: string | null;
   gmailScopeMissing: boolean;
+  linkedGmailNotice: boolean;
+  connectedAccounts: ConnectedEmailAccount[];
   pendingOpenSmartImport: boolean;
   setTheme: (mode: ThemeMode) => void;
   setActiveWorkspaceType: (type: WorkspaceType) => void;
   loginWithToken: (token: string, user: User) => Promise<void>;
   loginDemo: () => Promise<void>;
   startGoogleLogin: (options?: { openImport?: boolean }) => void;
+  startGoogleLink: (options?: { openImport?: boolean }) => Promise<void>;
+  refreshConnectedAccounts: () => Promise<void>;
+  disconnectGoogleAccount: (accountId: string) => Promise<void>;
   clearOauthError: () => void;
   setGmailScopeMissing: (missing: boolean) => void;
   clearGmailScopeMissing: () => void;
+  clearLinkedGmailNotice: () => void;
   clearPendingOpenSmartImport: () => void;
   refreshWorkspaces: () => Promise<void>;
   updateActiveWorkspace: (patch: WorkspaceUpdate) => Promise<Workspace | null>;
@@ -58,6 +65,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [googleConfigured, setGoogleConfigured] = useState<boolean>(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [gmailScopeMissing, setGmailScopeMissing] = useState<boolean>(false);
+  const [linkedGmailNotice, setLinkedGmailNotice] = useState<boolean>(false);
+  const [connectedAccounts, setConnectedAccounts] = useState<ConnectedEmailAccount[]>([]);
   const [pendingOpenSmartImport, setPendingOpenSmartImport] = useState<boolean>(false);
   const [theme, setThemeState] = useState<ThemeMode>('light');
 
@@ -88,18 +97,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         : window.location.hash;
       const hashParams = new URLSearchParams(rawHash);
       const oauthToken = hashParams.get('oauth_token');
+      const oauthLinked = hashParams.get('oauth_linked') === '1';
       const err = hashParams.get('oauth_error');
       const openImport = hashParams.get('open_import');
       const scopeMissingFlag =
         hashParams.get('gmail_scope_missing') === '1' || err === 'gmail_scope_missing';
-      if (oauthToken || err || openImport || scopeMissingFlag) {
+      if (oauthToken || oauthLinked || err || openImport || scopeMissingFlag) {
         if (oauthToken) {
           localStorage.setItem(TOKEN_KEY, oauthToken);
           setToken(oauthToken);
         }
+        if (oauthLinked) {
+          setLinkedGmailNotice(true);
+        }
         if (scopeMissingFlag) {
           setGmailScopeMissing(true);
-          if (!oauthToken && err) {
+          if (!oauthToken && !oauthLinked && err) {
             setOauthError(err);
           }
         } else {
@@ -119,13 +132,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!currentToken) {
       setUser(null);
       setWorkspaces([]);
+      setConnectedAccounts([]);
       setLoading(false);
       return;
     }
     try {
-      const [me, ws] = await Promise.all([api.me(), api.listWorkspaces()]);
+      const [me, ws, accounts] = await Promise.all([
+        api.me(),
+        api.listWorkspaces(),
+        api.listGoogleAccounts().catch(() => [] as ConnectedEmailAccount[]),
+      ]);
       setUser(me);
       setWorkspaces(ws);
+      setConnectedAccounts(accounts);
       if (me.gmail_connected) {
         setGmailScopeMissing(false);
       }
@@ -135,6 +154,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setToken(null);
         setUser(null);
         setWorkspaces([]);
+        setConnectedAccounts([]);
       }
     } finally {
       setLoading(false);
@@ -153,9 +173,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (newToken: string, newUser: User) => {
       localStorage.setItem(TOKEN_KEY, newToken);
       try {
-        const ws = await api.listWorkspaces();
+        const [ws, accounts] = await Promise.all([
+          api.listWorkspaces(),
+          api.listGoogleAccounts().catch(() => [] as ConnectedEmailAccount[]),
+        ]);
         setToken(newToken);
         setWorkspaces(ws);
+        setConnectedAccounts(accounts);
         setUser(newUser);
       } catch (err) {
         localStorage.removeItem(TOKEN_KEY);
@@ -201,8 +225,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     window.location.assign(`${API_BASE_URL}/api/auth/google/login?${params.toString()}`);
   }, []);
 
+  const startGoogleLink = useCallback(
+    async (options?: { openImport?: boolean }) => {
+      const res = await api.getGoogleLinkUrl({
+        returnTo: window.location.origin,
+        openImport: options?.openImport,
+      });
+      window.location.assign(res.auth_url);
+    },
+    [api]
+  );
+
+  const refreshConnectedAccounts = useCallback(async () => {
+    if (!localStorage.getItem(TOKEN_KEY)) return;
+    const [me, accounts] = await Promise.all([api.me(), api.listGoogleAccounts()]);
+    setUser(me);
+    setConnectedAccounts(accounts);
+    if (me.gmail_connected) {
+      setGmailScopeMissing(false);
+    }
+  }, [api]);
+
+  const disconnectGoogleAccount = useCallback(
+    async (accountId: string) => {
+      await api.deleteGoogleAccount(accountId);
+      await refreshConnectedAccounts();
+    },
+    [api, refreshConnectedAccounts]
+  );
+
   const clearOauthError = useCallback(() => setOauthError(null), []);
   const clearGmailScopeMissing = useCallback(() => setGmailScopeMissing(false), []);
+  const clearLinkedGmailNotice = useCallback(() => setLinkedGmailNotice(false), []);
   const clearPendingOpenSmartImport = useCallback(() => setPendingOpenSmartImport(false), []);
 
   const logout = useCallback(() => {
@@ -211,7 +265,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(null);
     setUser(null);
     setWorkspaces([]);
+    setConnectedAccounts([]);
     setGmailScopeMissing(false);
+    setLinkedGmailNotice(false);
     setPendingOpenSmartImport(false);
   }, [api]);
 
@@ -229,15 +285,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         googleConfigured,
         oauthError,
         gmailScopeMissing,
+        linkedGmailNotice,
+        connectedAccounts,
         pendingOpenSmartImport,
         setTheme,
         setActiveWorkspaceType,
         loginWithToken,
         loginDemo,
         startGoogleLogin,
+        startGoogleLink,
+        refreshConnectedAccounts,
+        disconnectGoogleAccount,
         clearOauthError,
         setGmailScopeMissing,
         clearGmailScopeMissing,
+        clearLinkedGmailNotice,
         clearPendingOpenSmartImport,
         refreshWorkspaces,
         updateActiveWorkspace,

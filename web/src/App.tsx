@@ -45,7 +45,9 @@ function LoopayShell() {
     loading,
     oauthError,
     gmailScopeMissing,
+    linkedGmailNotice,
     setGmailScopeMissing,
+    clearLinkedGmailNotice,
     pendingOpenSmartImport,
     clearPendingOpenSmartImport,
   } = useAuth();
@@ -121,6 +123,14 @@ function LoopayShell() {
       showToast(GMAIL_PERMISSION_MISSING_MESSAGE, 'error');
     }
   }, [user, gmailScopeMissing, showToast]);
+
+  useEffect(() => {
+    if (!user || !linkedGmailNotice) return;
+    if (!gmailScopeMissing) {
+      showToast('Gmail hesabı başarıyla bağlandı.');
+    }
+    clearLinkedGmailNotice();
+  }, [user, linkedGmailNotice, gmailScopeMissing, clearLinkedGmailNotice, showToast]);
 
   const refreshNotifications = useCallback(async () => {
     if (!user) return;

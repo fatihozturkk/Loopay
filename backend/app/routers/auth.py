@@ -1,26 +1,42 @@
 import secrets
 from datetime import timezone
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..database import get_db
 from ..google_oauth import (
-    GOOGLE_SCOPES,
     build_google_flow,
     create_oauth_state,
     decode_oauth_state,
     fetch_google_userinfo,
     has_gmail_scope,
     normalize_expiry_utc_naive,
+    sync_legacy_oauth_to_connected_accounts,
 )
-from ..models import GoogleOAuthToken, User
-from ..schemas import AuthResponse, GoogleAuthStatusOut, LoginRequest, RegisterRequest, UserOut
-from ..security import create_access_token, get_current_user, hash_password, verify_password
+from ..models import ConnectedEmailAccount, GoogleOAuthToken, User
+from ..schemas import (
+    AuthResponse,
+    ConnectedEmailAccountOut,
+    GoogleAuthStatusOut,
+    GoogleLinkUrlOut,
+    LoginRequest,
+    RegisterRequest,
+    UserOut,
+)
+from ..security import (
+    bearer_scheme,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    verify_password,
+)
 from ..seed import create_default_workspaces, seed_demo_data
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -28,12 +44,15 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 def _serialize_user(user: User) -> UserOut:
     oauth = user.google_oauth
+    accounts = list(getattr(user, "connected_email_accounts", None) or [])
+    has_account_gmail = any(a.access_token and has_gmail_scope(a.scopes) for a in accounts)
+    has_legacy_gmail = bool(oauth and oauth.access_token and has_gmail_scope(oauth.scopes))
     return UserOut(
         id=user.id,
         email=user.email,
         full_name=user.full_name,
         picture=oauth.picture if oauth else None,
-        gmail_connected=bool(oauth and oauth.access_token and has_gmail_scope(oauth.scopes)),
+        gmail_connected=has_account_gmail or has_legacy_gmail,
         last_gmail_sync_at=oauth.last_gmail_sync_at if oauth else None,
         created_at=user.created_at,
     )
@@ -121,7 +140,7 @@ def google_auth_status() -> GoogleAuthStatusOut:
     )
 
 
-def _ensure_oauth_consent_params(auth_url: str) -> str:
+def _ensure_oauth_consent_params(auth_url: str, *, prompt: str = "consent") -> str:
     parts = urlsplit(auth_url)
     query_pairs = [
         (k, v)
@@ -129,8 +148,43 @@ def _ensure_oauth_consent_params(auth_url: str) -> str:
         if k not in ("prompt", "access_type")
     ]
     query_pairs.append(("access_type", "offline"))
-    query_pairs.append(("prompt", "consent"))
+    query_pairs.append(("prompt", prompt))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_pairs), parts.fragment))
+
+
+def _start_google_oauth_url(
+    *,
+    safe_target: str,
+    open_import: bool,
+    mode: Literal["login", "link"],
+    user_id: str | None,
+    prompt: str,
+) -> str:
+    flow = build_google_flow()
+    # Pre-generate URL once so code_verifier (if PKCE enabled) is captured in signed state
+    temp_state = create_oauth_state(
+        return_to=safe_target,
+        open_import=open_import,
+        mode=mode,
+        user_id=user_id,
+    )
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        prompt=prompt,
+        include_granted_scopes="true",
+        state=temp_state,
+    )
+    if getattr(flow, "code_verifier", None):
+        signed_state = create_oauth_state(
+            return_to=safe_target,
+            open_import=open_import,
+            code_verifier=flow.code_verifier,
+            mode=mode,
+            user_id=user_id,
+        )
+        auth_url = auth_url.replace(temp_state, signed_state)
+
+    return _ensure_oauth_consent_params(auth_url, prompt=prompt)
 
 
 def _extract_granted_scopes(token_payload: object, creds: object) -> str:
@@ -154,33 +208,184 @@ def _extract_granted_scopes(token_payload: object, creds: object) -> str:
 def google_login(
     return_to: str | None = Query(default=None),
     open_import: bool = Query(default=False),
+    mode: Literal["login", "link"] = Query(default="login"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ):
     settings = get_settings()
     safe_target = _safe_return_to(return_to)
+
+    if mode == "link":
+        current_user = get_current_user(credentials=credentials, db=db)
+        if not settings.google_oauth_configured:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google OAuth henüz yapılandırılmamış.",
+            )
+        auth_url = _start_google_oauth_url(
+            safe_target=safe_target,
+            open_import=open_import,
+            mode="link",
+            user_id=current_user.id,
+            prompt="select_account consent",
+        )
+        return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
 
     if not settings.google_oauth_configured:
         fragment = urlencode({"oauth_error": "google_not_configured"})
         return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
 
-    flow = build_google_flow()
-    # Pre-generate URL once so code_verifier (if PKCE enabled) is captured in signed state
-    temp_state = create_oauth_state(return_to=safe_target, open_import=open_import)
-    auth_url, _ = flow.authorization_url(
-        access_type="offline",
+    auth_url = _start_google_oauth_url(
+        safe_target=safe_target,
+        open_import=open_import,
+        mode="login",
+        user_id=None,
         prompt="consent",
-        include_granted_scopes="true",
-        state=temp_state,
     )
-    if getattr(flow, "code_verifier", None):
-        signed_state = create_oauth_state(
-            return_to=safe_target,
-            open_import=open_import,
-            code_verifier=flow.code_verifier,
-        )
-        auth_url = auth_url.replace(temp_state, signed_state)
-
-    auth_url = _ensure_oauth_consent_params(auth_url)
     return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/google/link")
+def google_link(
+    return_to: str | None = Query(default=None),
+    open_import: bool = Query(default=False),
+    format: Literal["redirect", "json"] = Query(default="redirect"),
+    current_user: User = Depends(get_current_user),
+):
+    settings = get_settings()
+    safe_target = _safe_return_to(return_to)
+
+    if not settings.google_oauth_configured:
+        if format == "json":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google OAuth henüz yapılandırılmamış.",
+            )
+        fragment = urlencode({"oauth_error": "google_not_configured"})
+        return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
+
+    auth_url = _start_google_oauth_url(
+        safe_target=safe_target,
+        open_import=open_import,
+        mode="link",
+        user_id=current_user.id,
+        prompt="select_account consent",
+    )
+    if format == "json":
+        return GoogleLinkUrlOut(auth_url=auth_url)
+    return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
+
+
+@router.get("/google/accounts", response_model=list[ConnectedEmailAccountOut])
+def list_connected_google_accounts(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ConnectedEmailAccountOut]:
+    accounts = sync_legacy_oauth_to_connected_accounts(db, current_user)
+    return [
+        ConnectedEmailAccountOut(
+            id=acct.id,
+            provider=acct.provider,
+            email=acct.email,
+            gmail_connected=bool(acct.access_token and has_gmail_scope(acct.scopes)),
+            created_at=acct.created_at,
+            updated_at=acct.updated_at,
+        )
+        for acct in accounts
+    ]
+
+
+@router.delete("/google/accounts/{account_id}")
+def delete_connected_google_account(
+    account_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    acct = db.get(ConnectedEmailAccount, account_id)
+    if acct is None or acct.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bağlı Gmail hesabı bulunamadı.",
+        )
+
+    deleted_email = (acct.email or "").strip().lower()
+    db.delete(acct)
+    if deleted_email == (current_user.email or "").strip().lower():
+        legacy = db.get(GoogleOAuthToken, current_user.id)
+        if legacy is not None:
+            db.delete(legacy)
+    db.commit()
+    return {"ok": True, "deleted_id": account_id}
+
+
+def _upsert_connected_email_account(
+    db: Session,
+    *,
+    user_id: str,
+    email: str,
+    access_token: str,
+    new_refresh_token: str | None,
+    expiry,
+    scopes_str: str,
+) -> ConnectedEmailAccount:
+    row = db.scalar(
+        select(ConnectedEmailAccount).where(
+            ConnectedEmailAccount.user_id == user_id,
+            ConnectedEmailAccount.email == email,
+        )
+    )
+    if row is None:
+        row = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=email,
+            access_token=access_token,
+            refresh_token=new_refresh_token,
+            token_expiry=expiry,
+            scopes=scopes_str,
+        )
+    else:
+        row.access_token = access_token
+        if new_refresh_token:
+            row.refresh_token = new_refresh_token
+        row.token_expiry = expiry
+        row.scopes = scopes_str
+    db.add(row)
+    return row
+
+
+def _upsert_legacy_oauth_token(
+    db: Session,
+    *,
+    user_id: str,
+    google_sub: str,
+    picture: str | None,
+    access_token: str,
+    new_refresh_token: str | None,
+    expiry,
+    scopes_str: str,
+) -> GoogleOAuthToken:
+    oauth_row = db.get(GoogleOAuthToken, user_id)
+    if oauth_row is None:
+        oauth_row = GoogleOAuthToken(
+            user_id=user_id,
+            google_sub=google_sub,
+            picture=picture,
+            access_token=access_token,
+            refresh_token=new_refresh_token,
+            token_expiry=expiry,
+            scopes=scopes_str,
+        )
+    else:
+        oauth_row.google_sub = google_sub
+        oauth_row.picture = picture
+        oauth_row.access_token = access_token
+        if new_refresh_token:
+            oauth_row.refresh_token = new_refresh_token
+        oauth_row.token_expiry = expiry
+        oauth_row.scopes = scopes_str
+    db.add(oauth_row)
+    return oauth_row
 
 
 @router.get("/google/callback")
@@ -194,6 +399,8 @@ def google_callback(
     safe_target = settings.frontend_url
     open_import = False
     code_verifier: str | None = None
+    mode = "login"
+    link_user_id: str | None = None
 
     if state:
         try:
@@ -201,6 +408,9 @@ def google_callback(
             safe_target = _safe_return_to(state_data.get("return_to"))
             open_import = bool(state_data.get("open_import"))
             code_verifier = state_data.get("cv")
+            mode = str(state_data.get("mode") or "login")
+            raw_uid = state_data.get("user_id")
+            link_user_id = str(raw_uid) if raw_uid else None
         except Exception:
             fragment = urlencode({"oauth_error": "invalid_state"})
             return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
@@ -225,6 +435,51 @@ def google_callback(
         fragment = urlencode({"oauth_error": "email_missing"})
         return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
 
+    normalized_expiry = normalize_expiry_utc_naive(getattr(creds, "expiry", None))
+    expiry = normalized_expiry.replace(tzinfo=timezone.utc) if normalized_expiry is not None else None
+    scopes_str = _extract_granted_scopes(token_payload, creds)
+    new_refresh_token = getattr(creds, "refresh_token", None) or (
+        token_payload.get("refresh_token") if isinstance(token_payload, dict) else None
+    )
+    gmail_granted = has_gmail_scope(scopes_str)
+
+    if mode == "link":
+        target_user = db.get(User, link_user_id) if link_user_id else None
+        if target_user is None:
+            fragment = urlencode({"oauth_error": "invalid_state"})
+            return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
+
+        _upsert_connected_email_account(
+            db,
+            user_id=target_user.id,
+            email=email,
+            access_token=creds.token,
+            new_refresh_token=new_refresh_token,
+            expiry=expiry,
+            scopes_str=scopes_str,
+        )
+        if email == (target_user.email or "").strip().lower():
+            _upsert_legacy_oauth_token(
+                db,
+                user_id=target_user.id,
+                google_sub=str(info.get("sub") or email),
+                picture=info.get("picture"),
+                access_token=creds.token,
+                new_refresh_token=new_refresh_token,
+                expiry=expiry,
+                scopes_str=scopes_str,
+            )
+        db.commit()
+
+        params: dict[str, str] = {"oauth_linked": "1"}
+        if open_import:
+            params["open_import"] = "1"
+        if not gmail_granted:
+            params["gmail_scope_missing"] = "1"
+            params["oauth_error"] = "gmail_scope_missing"
+        fragment = urlencode(params)
+        return RedirectResponse(url=f"{safe_target}#{fragment}", status_code=status.HTTP_302_FOUND)
+
     full_name = (info.get("name") or email.split("@")[0]).strip()[:120]
     google_sub = str(info.get("sub") or email)
     picture = info.get("picture")
@@ -242,43 +497,32 @@ def google_callback(
     elif full_name and user.full_name != full_name:
         user.full_name = full_name
 
-    normalized_expiry = normalize_expiry_utc_naive(getattr(creds, "expiry", None))
-    expiry = normalized_expiry.replace(tzinfo=timezone.utc) if normalized_expiry is not None else None
-
-    scopes_str = _extract_granted_scopes(token_payload, creds)
-    oauth_row = db.get(GoogleOAuthToken, user.id)
-    new_refresh_token = getattr(creds, "refresh_token", None) or (
-        token_payload.get("refresh_token") if isinstance(token_payload, dict) else None
+    oauth_row = _upsert_legacy_oauth_token(
+        db,
+        user_id=user.id,
+        google_sub=google_sub,
+        picture=picture,
+        access_token=creds.token,
+        new_refresh_token=new_refresh_token,
+        expiry=expiry,
+        scopes_str=scopes_str,
     )
-    if oauth_row is None:
-        oauth_row = GoogleOAuthToken(
-            user_id=user.id,
-            google_sub=google_sub,
-            picture=picture,
-            access_token=creds.token,
-            refresh_token=new_refresh_token,
-            token_expiry=expiry,
-            scopes=scopes_str,
-        )
-        db.add(oauth_row)
-    else:
-        oauth_row.google_sub = google_sub
-        oauth_row.picture = picture
-        oauth_row.access_token = creds.token
-        # Google omits refresh_token on subsequent logins; preserve any previously stored value.
-        if new_refresh_token:
-            oauth_row.refresh_token = new_refresh_token
-        oauth_row.token_expiry = expiry
-        oauth_row.scopes = scopes_str
-        db.add(oauth_row)
+    _upsert_connected_email_account(
+        db,
+        user_id=user.id,
+        email=email,
+        access_token=creds.token,
+        new_refresh_token=new_refresh_token,
+        expiry=expiry,
+        scopes_str=scopes_str,
+    )
 
     db.commit()
     db.refresh(oauth_row)
     db.refresh(user)
 
-    gmail_granted = has_gmail_scope(scopes_str)
     app_token = create_access_token(user.id, user.email)
-    params: dict[str, str] = {"oauth_token": app_token}
+    params = {"oauth_token": app_token}
     if open_import:
         params["open_import"] = "1"
     if not gmail_granted:

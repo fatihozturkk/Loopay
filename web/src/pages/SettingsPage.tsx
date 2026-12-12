@@ -21,6 +21,7 @@ import type {
 } from '@loopay/shared';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { ConnectedGmailAccountsPanel } from '../components/ConnectedGmailAccountsPanel';
 import {
   GMAIL_CONSENT_CHECKBOX_HINT,
   GMAIL_PERMISSION_MISSING_MESSAGE,
@@ -297,7 +298,7 @@ export function SettingsPage({
             </button>
           </div>
 
-          {(gmailScopeMissing || (!user?.gmail_connected && googleConfigured)) && (
+          {gmailScopeMissing && (
             <div className="mt-4 space-y-2 rounded-xl border border-[#F0C7BE] bg-[#FDF4F2] p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="min-w-0 flex-1">
@@ -323,6 +324,10 @@ export function SettingsPage({
               </p>
             </div>
           )}
+
+          <div className="mt-4">
+            <ConnectedGmailAccountsPanel openImportOnLink={false} />
+          </div>
         </div>
 
         {/* Privacy & Trust Guarantee */}

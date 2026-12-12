@@ -23,6 +23,19 @@ export interface GoogleAuthStatus {
   redirect_uri: string;
 }
 
+export interface ConnectedEmailAccount {
+  id: string;
+  provider: string;
+  email: string;
+  gmail_connected: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GoogleLinkUrlResponse {
+  auth_url: string;
+}
+
 export interface AuthResponse {
   access_token: string;
   token_type: 'bearer';
@@ -146,6 +159,7 @@ export interface Subscription {
   price_changed_at?: string | null;
   price_history?: PriceHistoryPoint[];
   price_hike?: PriceHike | null;
+  source_email?: string | null;
   amount_try: number;
   monthly_equivalent_try: number;
   days_until_renewal: number;
@@ -174,6 +188,7 @@ export interface SubscriptionCreate {
   previous_amount?: number | null;
   price_changed_at?: string | null;
   price_history?: PriceHistoryPoint[];
+  source_email?: string | null;
 }
 
 export type BulkSubscriptionItem = Omit<SubscriptionCreate, 'workspace_id'>;
@@ -216,6 +231,7 @@ export interface ParsedSubscriptionCandidate {
   last_paid_date?: string | null;
   price_hike?: PriceHike | null;
   price_history?: PriceHistoryPoint[];
+  source_email?: string | null;
 }
 
 export interface SmartImportParseResponse {
@@ -244,6 +260,7 @@ export interface SubscriptionUpdate {
   previous_amount?: number | null;
   price_changed_at?: string | null;
   price_history?: PriceHistoryPoint[];
+  source_email?: string | null;
 }
 
 export interface CategoryBreakdown {

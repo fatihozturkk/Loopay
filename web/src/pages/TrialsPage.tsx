@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { BellRing, CheckCircle2, ExternalLink, Search } from 'lucide-react';
+import { BellRing, CheckCircle2, ExternalLink, Mail, Search } from 'lucide-react';
 import {
   formatCurrency,
   formatDateTR,
@@ -161,6 +161,15 @@ export function TrialsPage({
                               Deneme Aktif
                             </span>
                           )}
+                          {sub.source_email && (
+                            <span
+                              title={`Kaynak mail: ${sub.source_email}`}
+                              className="inline-flex max-w-[180px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#64625D]"
+                            >
+                              <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                              <span className="truncate">{sub.source_email}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -293,6 +302,15 @@ export function TrialsPage({
                         ) : (
                           <span className="inline-block rounded-full border border-[#CBE0D8] bg-[#EAF3F0] px-2 py-0.5 text-[10px] font-bold text-[#0B5D47]">
                             Deneme Aktif
+                          </span>
+                        )}
+                        {sub.source_email && (
+                          <span
+                            title={`Kaynak mail: ${sub.source_email}`}
+                            className="inline-flex max-w-[180px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#64625D]"
+                          >
+                            <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                            <span className="truncate">{sub.source_email}</span>
                           </span>
                         )}
                       </div>

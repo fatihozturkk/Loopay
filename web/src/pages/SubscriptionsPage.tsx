@@ -227,6 +227,15 @@ export function SubscriptionsPage({
                           <p className="truncate text-xs text-[#64625D]">
                             {sub.category} • {getCycleLabel(sub.billing_cycle)}
                           </p>
+                          {sub.source_email && (
+                            <span
+                              title={`Kaynak mail: ${sub.source_email}`}
+                              className="mt-1 inline-flex max-w-[190px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#64625D]"
+                            >
+                              <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                              <span className="truncate">{sub.source_email}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -367,6 +376,15 @@ export function SubscriptionsPage({
                           <p className="text-xs text-[#64625D]">
                             {sub.category} • {getCycleLabel(sub.billing_cycle)}
                           </p>
+                          {sub.source_email && (
+                            <span
+                              title={`Kaynak mail: ${sub.source_email}`}
+                              className="mt-1 inline-flex max-w-[210px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#64625D]"
+                            >
+                              <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                              <span className="truncate">{sub.source_email}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>

@@ -362,6 +362,15 @@ export function DashboardPage({
                           <p className="truncate text-xs text-[#64625D]">
                             {sub.category} • {sub.payment_label}
                           </p>
+                          {sub.source_email && (
+                            <span
+                              title={`Kaynak mail: ${sub.source_email}`}
+                              className="mt-1 inline-flex max-w-[200px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#64625D]"
+                            >
+                              <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                              <span className="truncate">{sub.source_email}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
 

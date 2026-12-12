@@ -8,6 +8,8 @@ from urllib.parse import urlencode
 
 import httpx
 import jwt
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -25,7 +27,7 @@ except ImportError:
     _HAS_GOOGLE_AUTH = False
 
 from .config import get_settings
-from .models import GoogleOAuthToken
+from .models import ConnectedEmailAccount, GoogleOAuthToken, User
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 
@@ -240,7 +242,12 @@ def build_google_flow(state: str | None = None):
 
 
 def create_oauth_state(
-    return_to: str, open_import: bool = False, code_verifier: str | None = None
+    return_to: str,
+    open_import: bool = False,
+    code_verifier: str | None = None,
+    *,
+    mode: str = "login",
+    user_id: str | None = None,
 ) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
@@ -249,6 +256,8 @@ def create_oauth_state(
         "return_to": return_to,
         "open_import": open_import,
         "cv": code_verifier,
+        "mode": mode,
+        "user_id": user_id,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=10)).timestamp()),
     }
@@ -289,7 +298,50 @@ def _extract_refresh_error_reason(exc: Exception) -> str:
     return str(exc) or exc.__class__.__name__
 
 
-def build_gmail_credentials(token_row: GoogleOAuthToken, db: Session):
+def sync_legacy_oauth_to_connected_accounts(
+    db: Session, user: User
+) -> list[ConnectedEmailAccount]:
+    """Ensure any legacy GoogleOAuthToken row is mirrored into connected_email_accounts."""
+    legacy = db.get(GoogleOAuthToken, user.id)
+    if legacy is not None and legacy.access_token:
+        norm_email = (user.email or "").strip().lower()
+        if norm_email:
+            existing = db.scalar(
+                select(ConnectedEmailAccount).where(
+                    ConnectedEmailAccount.user_id == user.id,
+                    ConnectedEmailAccount.email == norm_email,
+                )
+            )
+            if existing is None:
+                db.add(
+                    ConnectedEmailAccount(
+                        user_id=user.id,
+                        provider="gmail",
+                        email=norm_email,
+                        access_token=legacy.access_token,
+                        refresh_token=legacy.refresh_token,
+                        token_expiry=legacy.token_expiry,
+                        scopes=legacy.scopes or "",
+                    )
+                )
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+            elif existing.access_token == legacy.access_token and existing.scopes != (legacy.scopes or ""):
+                existing.scopes = legacy.scopes or ""
+                db.add(existing)
+                db.commit()
+    return list(
+        db.scalars(
+            select(ConnectedEmailAccount)
+            .where(ConnectedEmailAccount.user_id == user.id)
+            .order_by(ConnectedEmailAccount.created_at.asc())
+        ).all()
+    )
+
+
+def build_gmail_credentials(token_row: GoogleOAuthToken | ConnectedEmailAccount, db: Session):
     settings = get_settings()
     scopes = [s for s in token_row.scopes.split() if s] or GOOGLE_SCOPES
     expiry = normalize_expiry_utc_naive(token_row.token_expiry)

@@ -123,6 +123,21 @@ class GoogleAuthStatusOut(BaseModel):
     redirect_uri: str
 
 
+class ConnectedEmailAccountOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    provider: str
+    email: str
+    gmail_connected: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class GoogleLinkUrlOut(BaseModel):
+    auth_url: str
+
+
 class RegisterRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     full_name: str = Field(..., min_length=2, max_length=120)
@@ -267,6 +282,7 @@ class SubscriptionCreate(BaseModel):
     previous_amount: float | None = Field(default=None, ge=0)
     price_changed_at: date | None = None
     price_history: list[PriceHistoryPointOut] | None = None
+    source_email: str | None = Field(default=None, max_length=255)
 
     @field_validator("payment_label")
     @classmethod
@@ -295,6 +311,7 @@ class SubscriptionUpdate(BaseModel):
     previous_amount: float | None = Field(default=None, ge=0)
     price_changed_at: date | None = None
     price_history: list[PriceHistoryPointOut] | None = None
+    source_email: str | None = Field(default=None, max_length=255)
 
     @field_validator("payment_label")
     @classmethod
@@ -337,6 +354,7 @@ class SubscriptionOut(BaseModel):
     price_changed_at: date | None = None
     price_history: list[PriceHistoryPointOut] = Field(default_factory=list)
     price_hike: PriceHikeOut | None = None
+    source_email: str | None = None
     amount_try: float
     monthly_equivalent_try: float
     days_until_renewal: int
@@ -366,6 +384,7 @@ class BulkSubscriptionItem(BaseModel):
     previous_amount: float | None = Field(default=None, ge=0)
     price_changed_at: date | None = None
     price_history: list[PriceHistoryPointOut] | None = None
+    source_email: str | None = Field(default=None, max_length=255)
 
     @field_validator("payment_label")
     @classmethod
@@ -419,6 +438,7 @@ class ParsedSubscriptionCandidateOut(BaseModel):
     last_paid_date: date | None = None
     price_hike: PriceHikeOut | None = None
     price_history: list[PriceHistoryPointOut] = Field(default_factory=list)
+    source_email: str | None = None
 
 
 class SmartImportParseResponseOut(BaseModel):

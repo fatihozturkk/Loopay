@@ -109,6 +109,7 @@ def export_subscriptions(
                 "payment_label",
                 "cancel_url",
                 "notes",
+                "source_email",
             ],
         )
         writer.writeheader()
@@ -128,6 +129,7 @@ def export_subscriptions(
                     "payment_label": row.payment_label,
                     "cancel_url": row.cancel_url or "",
                     "notes": row.notes or "",
+                    "source_email": row.source_email or "",
                 }
             )
         return PlainTextResponse(
@@ -186,6 +188,7 @@ def import_subscriptions(
         "notes",
         "icon_key",
         "brand_color",
+        "source_email",
     }
 
     for idx, raw in enumerate(items, start=1):
@@ -287,11 +290,39 @@ def bulk_create_subscriptions(
 ) -> BulkSubscriptionCreateResponse:
     get_owned_workspace(db, payload.workspace_id, current_user)
 
+    existing_rows = list(
+        db.scalars(
+            select(Subscription).where(
+                Subscription.workspace_id == payload.workspace_id,
+                Subscription.status != "cancelled",
+            )
+        ).all()
+    )
+
+    def _find_matching_existing(item_data: dict) -> Subscription | None:
+        src_email = (item_data.get("source_email") or "").strip().lower()
+        if not src_email:
+            return None
+        item_key = (item_data.get("catalog_id") or item_data["service_name"]).strip().lower()
+        item_cur = item_data.get("currency")
+        item_cycle = item_data.get("billing_cycle")
+        item_amt = float(item_data.get("amount") or 0.0)
+        for row in existing_rows:
+            row_key = (row.catalog_id or row.service_name).strip().lower()
+            if row_key != item_key or row.currency != item_cur or row.billing_cycle != item_cycle:
+                continue
+            row_src = (row.source_email or "").strip().lower()
+            if row_src == src_email or (not row_src and abs(float(row.amount) - item_amt) < 0.01):
+                return row
+        return None
+
     today = date.today()
     created_rows: list[Subscription] = []
     for item in payload.items:
         data = item.model_dump()
         data["workspace_id"] = payload.workspace_id
+        if data.get("source_email"):
+            data["source_email"] = data["source_email"].strip().lower()
         if data.get("price_history") is not None:
             data["price_history"] = _dump_price_history(item.price_history)
         if data["billing_cycle"] == "trial" and data["status"] == "active":
@@ -303,8 +334,30 @@ def bulk_create_subscriptions(
                 data["next_renewal_date"] = data["trial_end_date"]
             else:
                 data["trial_end_date"] = data["next_renewal_date"]
+
+        matched = _find_matching_existing(data)
+        if matched is not None:
+            matched.amount = data["amount"]
+            matched.next_renewal_date = data["next_renewal_date"]
+            if data.get("source_email"):
+                matched.source_email = data["source_email"]
+            if data.get("previous_amount") is not None:
+                matched.previous_amount = data["previous_amount"]
+            if data.get("price_changed_at") is not None:
+                matched.price_changed_at = data["price_changed_at"]
+            if data.get("price_history") is not None:
+                matched.price_history = data["price_history"]
+            if data.get("trial_start_date") is not None:
+                matched.trial_start_date = data["trial_start_date"]
+            if data.get("trial_end_date") is not None:
+                matched.trial_end_date = data["trial_end_date"]
+            db.add(matched)
+            created_rows.append(matched)
+            continue
+
         sub = Subscription(**data)
         db.add(sub)
+        existing_rows.append(sub)
         created_rows.append(sub)
 
     db.commit()

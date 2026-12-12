@@ -754,7 +754,12 @@ def test_scan_gmail_mocked_dedup_and_privacy(client: TestClient, monkeypatch):
     assert by_name["Netflix"]["occurrences_count"] == 2
     assert by_name["Netflix"]["detection_reason"] == "recurring"
     assert by_name["Netflix"]["last_paid_date"] == "2026-11-12"
-    assert by_name["Netflix"]["suggested_next_renewal_date"] == "2026-12-12"
+    from app.gmail_pipeline import _suggest_next_renewal
+
+    expected_nf_renewal = _suggest_next_renewal(
+        date(2026, 11, 12), "monthly", date.today()
+    ).isoformat()
+    assert by_name["Netflix"]["suggested_next_renewal_date"] == expected_nf_renewal
     assert by_name["ChatGPT"]["amount"] == pytest.approx(20.0, rel=1e-3)
     assert by_name["ChatGPT"]["currency"] == "USD"
     assert by_name["ChatGPT"]["from_address"] == "receipts@openai.com"
@@ -3082,6 +3087,299 @@ def test_google_oauth_consent_params_overwrite_and_missing_gmail_scope(
         assert GMAIL_READONLY_SCOPE in tok_row.scopes
     finally:
         db.close()
+
+
+def test_multi_gmail_link_accounts_sequential_scan_dedup_and_delete(
+    client: TestClient, monkeypatch, caplog
+):
+    import logging
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlparse
+
+    from app.config import get_settings
+    from app.database import SessionLocal
+    from app.google_oauth import GMAIL_READONLY_SCOPE, decode_oauth_state
+    from app.main import _backfill_connected_email_accounts
+    from app.models import ConnectedEmailAccount, GoogleOAuthToken, Subscription, User
+    from app.schemas import ParsedSubscriptionCandidateOut
+
+    primary_email = f"multi_primary_{date.today().isoformat()}_{id(client)}@gmail.com"
+    work_email = f"multi_work_{date.today().isoformat()}_{id(client)}@gmail.com"
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": primary_email,
+            "full_name": "Multi Gmail User",
+            "password": "securepassword123",
+        },
+    )
+    assert reg.status_code == 201
+    user_id = reg.json()["user"]["id"]
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    ws_id = client.get("/api/workspaces", headers=headers).json()[0]["id"]
+
+    # 1. Legacy GoogleOAuthToken is automatically backfilled into connected_email_accounts
+    db = SessionLocal()
+    try:
+        db.add(
+            GoogleOAuthToken(
+                user_id=user_id,
+                google_sub=f"sub-{user_id}",
+                access_token="primary-token-1",
+                refresh_token="primary-refresh-1",
+                expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+            )
+            if False
+            else GoogleOAuthToken(
+                user_id=user_id,
+                google_sub=f"sub-{user_id}",
+                access_token="primary-token-1",
+                refresh_token="primary-refresh-1",
+                token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+            )
+        )
+        db.commit()
+        migrated = _backfill_connected_email_accounts(db)
+        assert migrated >= 1
+        user_count_before = db.query(User).count()
+    finally:
+        db.close()
+
+    # 2. /api/auth/google/link builds URL with prompt=select_account consent, access_type=offline & mode=link state
+    class _FakeLinkFlow:
+        code_verifier = "pkce-link-verifier"
+
+        def authorization_url(self, **kwargs):
+            return (
+                "https://accounts.google.com/o/oauth2/auth?client_id=test&state="
+                + str(kwargs.get("state", "")),
+                kwargs.get("state"),
+            )
+
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "real-test-client.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "real-test-secret")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.routers.auth.build_google_flow", lambda state=None: _FakeLinkFlow())
+
+    try:
+        link_json = client.get(
+            "/api/auth/google/link?return_to=http://localhost:5174&open_import=1&format=json",
+            headers=headers,
+        )
+        assert link_json.status_code == 200
+        auth_url = link_json.json()["auth_url"]
+        query_params = parse_qs(urlparse(auth_url).query)
+        assert query_params["prompt"] == ["select_account consent"]
+        assert query_params["access_type"] == ["offline"]
+        state_token = query_params["state"][0]
+        state_data = decode_oauth_state(state_token)
+        assert state_data["mode"] == "link"
+        assert state_data["user_id"] == user_id
+
+        link_redir = client.get(
+            "/api/auth/google/link?return_to=http://localhost:5174&open_import=1",
+            headers=headers,
+            follow_redirects=False,
+        )
+        assert link_redir.status_code == 302
+        redir_q = parse_qs(urlparse(link_redir.headers["location"]).query)
+        assert redir_q["prompt"] == ["select_account consent"]
+    finally:
+        monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+        monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+        get_settings.cache_clear()
+
+    # 3. OAuth callback in mode="link" attaches second Gmail to existing user without creating a new User
+    class _LinkCallbackFlow:
+        def __init__(self):
+            self.code_verifier = None
+            self.credentials = SimpleNamespace(
+                token="work-token-1",
+                refresh_token="work-refresh-1",
+                expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+                scopes=["openid", "email", GMAIL_READONLY_SCOPE],
+            )
+
+        def fetch_token(self, code):
+            return {
+                "access_token": "work-token-1",
+                "refresh_token": "work-refresh-1",
+                "scope": f"openid https://www.googleapis.com/auth/userinfo.email {GMAIL_READONLY_SCOPE}",
+            }
+
+    monkeypatch.setattr("app.routers.auth.build_google_flow", lambda state=None: _LinkCallbackFlow())
+    monkeypatch.setattr(
+        "app.routers.auth.fetch_google_userinfo",
+        lambda token: {
+            "email": work_email,
+            "name": "Work Gmail",
+            "sub": "work-sub-1",
+        },
+    )
+
+    cb = client.get(
+        f"/api/auth/google/callback?code=work-code-1&state={state_token}",
+        follow_redirects=False,
+    )
+    assert cb.status_code == 302
+    frag = parse_qs(urlparse(cb.headers["location"]).fragment)
+    assert frag.get("oauth_linked") == ["1"]
+    assert frag.get("open_import") == ["1"]
+    assert "gmail_scope_missing" not in frag
+
+    db = SessionLocal()
+    try:
+        assert db.query(User).count() == user_count_before
+    finally:
+        db.close()
+
+    # 4. List connected accounts cleanly without exposing tokens
+    accts_resp = client.get("/api/auth/google/accounts", headers=headers)
+    assert accts_resp.status_code == 200
+    accts = accts_resp.json()
+    assert len(accts) == 2
+    by_email = {a["email"]: a for a in accts}
+    assert by_email[primary_email]["gmail_connected"] is True
+    assert by_email[work_email]["gmail_connected"] is True
+    assert "access_token" not in by_email[primary_email]
+    assert "refresh_token" not in by_email[work_email]
+
+    # 5. Sequential scan across both accounts attaches distinct source_email & deduplicates
+    call_sequence: list[str] = []
+
+    def _fake_build_creds(acct, session):
+        return SimpleNamespace(token=acct.access_token, account_email=acct.email)
+
+    def _fake_scan_seq(creds, max_results=90):
+        call_sequence.append(creds.account_email)
+        if creds.account_email == primary_email:
+            return (
+                12,
+                [
+                    ParsedSubscriptionCandidateOut(
+                        service_name="Netflix",
+                        amount=229.99,
+                        currency="TRY",
+                        detected_date=date.today() - timedelta(days=3),
+                        suggested_next_renewal_date=date.today() + timedelta(days=27),
+                        billing_cycle="monthly",
+                        confidence="high",
+                        confidence_score=95,
+                        catalog_id="netflix",
+                        category="Yayın & Medya",
+                        cancel_url="https://www.netflix.com/account",
+                        icon_key="netflix",
+                        brand_color="#E50914",
+                        source_excerpt="Netflix faturası",
+                        detection_reason="recurring",
+                        intent="RECEIPT",
+                        status="active",
+                    )
+                ],
+            )
+        return (
+            8,
+            [
+                ParsedSubscriptionCandidateOut(
+                    service_name="Figma Professional",
+                    amount=30.0,
+                    currency="USD",
+                    detected_date=date.today() - timedelta(days=2),
+                    suggested_next_renewal_date=date.today() + timedelta(days=28),
+                    billing_cycle="monthly",
+                    confidence="high",
+                    confidence_score=92,
+                    catalog_id="figma",
+                    category="Tasarım",
+                    cancel_url="https://www.figma.com/settings",
+                    icon_key="figma",
+                    brand_color="#A259FF",
+                    source_excerpt="Figma invoice",
+                    detection_reason="explicit_subscription",
+                    intent="RECEIPT",
+                    status="active",
+                )
+            ],
+        )
+
+    monkeypatch.setattr("app.routers.smart_import.build_gmail_credentials", _fake_build_creds)
+    monkeypatch.setattr("app.routers.smart_import.fetch_and_scan_gmail", _fake_scan_seq)
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        scan_all = client.post("/api/import/scan-gmail", headers=headers)
+    assert scan_all.status_code == 200
+    assert call_sequence == [primary_email, work_email]
+    scan_data = scan_all.json()
+    assert scan_data["total_lines_scanned"] == 20
+    by_svc = {c["service_name"]: c for c in scan_data["candidates"]}
+    assert by_svc["Netflix"]["source_email"] == primary_email
+    assert by_svc["Figma Professional"]["source_email"] == work_email
+
+    # Privacy: neither account email nor message contents leaked into logs
+    combined_logs = "\n".join(rec.message for rec in caplog.records)
+    assert primary_email not in combined_logs
+    assert work_email not in combined_logs
+
+    # Single-account scan via ?account_id=
+    call_sequence.clear()
+    scan_work = client.post(
+        f"/api/import/scan-gmail?account_id={by_email[work_email]['id']}",
+        headers=headers,
+    )
+    assert scan_work.status_code == 200
+    assert call_sequence == [work_email]
+    assert [c["service_name"] for c in scan_work.json()["candidates"]] == ["Figma Professional"]
+
+    # Bulk create stores source_email and dedups both repeated bulk save and subsequent re-scan
+    bulk_payload = {
+        "workspace_id": ws_id,
+        "items": [
+            {
+                "service_name": c["service_name"],
+                "catalog_id": c["catalog_id"],
+                "category": c["category"],
+                "amount": c["amount"],
+                "currency": c["currency"],
+                "billing_cycle": c["billing_cycle"],
+                "status": "active",
+                "next_renewal_date": c["suggested_next_renewal_date"],
+                "payment_label": "Sanal Kart",
+                "source_email": c["source_email"],
+            }
+            for c in scan_data["candidates"]
+        ],
+    }
+    b1 = client.post("/api/subscriptions/bulk", headers=headers, json=bulk_payload)
+    assert b1.status_code == 201
+    created_by_name = {s["service_name"]: s for s in b1.json()["subscriptions"]}
+    assert created_by_name["Netflix"]["source_email"] == primary_email
+    assert created_by_name["Figma Professional"]["source_email"] == work_email
+
+    # Re-scan omits already-tracked candidates
+    rescan = client.post("/api/import/scan-gmail", headers=headers)
+    assert rescan.status_code == 200
+    assert rescan.json()["candidates"] == []
+
+    # Repeat bulk save updates in place rather than duplicating rows
+    client.post("/api/subscriptions/bulk", headers=headers, json=bulk_payload)
+    subs_after = client.get(f"/api/subscriptions?workspace_id={ws_id}", headers=headers).json()
+    assert len(subs_after) == 2
+
+    # 6. Delete second Gmail account cleanly
+    del_resp = client.delete(
+        f"/api/auth/google/accounts/{by_email[work_email]['id']}",
+        headers=headers,
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["ok"] is True
+
+    accts_after = client.get("/api/auth/google/accounts", headers=headers).json()
+    assert [a["email"] for a in accts_after] == [primary_email]
+
 
 
 

@@ -33,6 +33,7 @@ import {
   type SubscriptionStatus,
 } from '@loopay/shared';
 import { useAuth } from '../context/AuthContext';
+import { ConnectedGmailAccountsPanel } from './ConnectedGmailAccountsPanel';
 import {
   GMAIL_CONSENT_CHECKBOX_HINT,
   GMAIL_PERMISSION_MISSING_MESSAGE,
@@ -417,17 +418,17 @@ export function AddSubscriptionModal({
     }
   };
 
-  const handleScanGmail = async () => {
+  const handleScanGmail = async (accountId?: string) => {
     setParsing(true);
     setGmailPermissionError(false);
     try {
-      const res = await api.scanGmail();
+      const res = await api.scanGmail(accountId);
       setGmailScopeMissing(false);
-      setParsedFilename('Gmail Satın Almalar (Son 365 Gün)');
+      setParsedFilename('Gmail Satın Almalar');
       setScannedLinesCount(res.total_lines_scanned);
       setCandidates(mapParsedCandidates(res.candidates));
       if (res.candidates.length === 0) {
-        showToast('Son 1 yılda tekrarlanan veya abonelik makbuzu bulunamadı.');
+        showToast('Son dönemde yeni veya tekrarlanan abonelik makbuzu bulunamadı.');
       } else {
         showToast(`Gmail taramasında ${res.candidates.length} abonelik tespit edildi.`);
       }
@@ -477,6 +478,7 @@ export function AddSubscriptionModal({
           price_changed_at: c.price_hike?.detected_at ?? null,
           price_history:
             c.price_history && c.price_history.length > 0 ? c.price_history : undefined,
+          source_email: c.source_email ?? null,
         };
       });
       const res = await api.bulkCreateSubscriptions({
@@ -1034,11 +1036,11 @@ export function AddSubscriptionModal({
                       <button
                         type="button"
                         disabled={parsing}
-                        onClick={handleScanGmail}
+                        onClick={() => void handleScanGmail()}
                         className="inline-flex items-center gap-2 rounded-xl bg-[#0B5D47] px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-[#084736] disabled:opacity-60"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
-                        {parsing ? 'Gmail Taranıyor...' : 'Satın Almaları ve Abonelikleri Tara'}
+                        {parsing ? 'Gmail Taranıyor...' : 'Tüm Bağlı Mailleri Tara'}
                       </button>
                     </div>
                   ) : (
@@ -1066,6 +1068,12 @@ export function AddSubscriptionModal({
                       )}
                     </div>
                   )}
+
+                  <ConnectedGmailAccountsPanel
+                    onScanAccount={handleScanGmail}
+                    parsing={parsing}
+                    openImportOnLink={true}
+                  />
                 </div>
               ) : importMode === 'text' ? (
                 <div className="space-y-3 rounded-2xl border border-[#E7E3DA] bg-white p-4 shadow-card">
@@ -1258,6 +1266,12 @@ export function AddSubscriptionModal({
                                         cand.price_hike.currency
                                       )}{' '}
                                       (+%{cand.price_hike.increase_percent})
+                                    </span>
+                                  )}
+                                  {cand.source_email && (
+                                    <span className="inline-flex max-w-[190px] items-center gap-1 truncate rounded-full border border-[#E7E3DA] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-semibold text-[#64625D]">
+                                      <Mail className="h-2.5 w-2.5 shrink-0 text-[#0B5D47]" />
+                                      <span className="truncate">{cand.source_email}</span>
                                     </span>
                                   )}
                                 </div>

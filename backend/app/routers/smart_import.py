@@ -3,6 +3,7 @@ import logging
 
 import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 try:
@@ -14,9 +15,19 @@ except ImportError:
 from ..database import get_db
 from ..gmail_pipeline import GMAIL_SCAN_MAX_RESULTS, is_gmail_rate_limit_reason
 from ..gmail_sync import sync_user_gmail_for_hikes
-from ..google_oauth import OAuthRefreshError, build_gmail_credentials, has_gmail_scope
-from ..models import User
-from ..schemas import GmailSyncResponseOut, ParseTextRequest, SmartImportParseResponseOut
+from ..google_oauth import (
+    OAuthRefreshError,
+    build_gmail_credentials,
+    has_gmail_scope,
+    sync_legacy_oauth_to_connected_accounts,
+)
+from ..models import ConnectedEmailAccount, Subscription, User, Workspace
+from ..schemas import (
+    GmailSyncResponseOut,
+    ParseTextRequest,
+    ParsedSubscriptionCandidateOut,
+    SmartImportParseResponseOut,
+)
 from ..security import get_current_user
 from ..smart_import import (
     fetch_and_scan_gmail,
@@ -170,65 +181,172 @@ async def parse_import_file(
     )
 
 
+def _candidate_identity_key(cand: ParsedSubscriptionCandidateOut) -> tuple[str, str, str]:
+    key_name = (cand.catalog_id or cand.service_name).strip().lower()
+    return (key_name, cand.currency, cand.billing_cycle)
+
+
+def _deduplicate_candidates_and_existing(
+    candidates: list[ParsedSubscriptionCandidateOut],
+    db: Session,
+    user_id: str,
+) -> list[ParsedSubscriptionCandidateOut]:
+    existing_rows = list(
+        db.scalars(
+            select(Subscription)
+            .join(Workspace, Subscription.workspace_id == Workspace.id)
+            .where(Workspace.user_id == user_id, Subscription.status != "cancelled")
+        ).all()
+    )
+
+    seen_exact: set[tuple[str, str, str, float, str, str]] = set()
+    cross_account_best: dict[tuple[str, str, str, float, str], ParsedSubscriptionCandidateOut] = {}
+    ordered_unique: list[ParsedSubscriptionCandidateOut] = []
+
+    for cand in candidates:
+        base_key = _candidate_identity_key(cand)
+        src_email = (cand.source_email or "").strip().lower()
+        amt = round(float(cand.amount), 2)
+        status_key = (cand.status or "active").lower()
+        exact_key = (*base_key, amt, status_key, src_email)
+        if exact_key in seen_exact:
+            continue
+        seen_exact.add(exact_key)
+
+        date_key = (cand.detected_date or cand.suggested_next_renewal_date).isoformat()
+        forwarded_key = (*base_key, amt, date_key)
+        prev = cross_account_best.get(forwarded_key)
+        if prev is not None:
+            if cand.confidence_score > prev.confidence_score:
+                idx = ordered_unique.index(prev)
+                ordered_unique[idx] = cand
+                cross_account_best[forwarded_key] = cand
+            continue
+        cross_account_best[forwarded_key] = cand
+        ordered_unique.append(cand)
+
+    filtered: list[ParsedSubscriptionCandidateOut] = []
+    for cand in ordered_unique:
+        cand_key = _candidate_identity_key(cand)
+        cand_src = (cand.source_email or "").strip().lower()
+        cand_amt = float(cand.amount)
+        already_tracked = False
+        for row in existing_rows:
+            row_key = ((row.catalog_id or row.service_name).strip().lower(), row.currency, row.billing_cycle)
+            if row_key != cand_key:
+                continue
+            row_src = (row.source_email or "").strip().lower()
+            if (cand_src and row_src == cand_src) or (not row_src and abs(float(row.amount) - cand_amt) < 0.01):
+                already_tracked = True
+                break
+        if not already_tracked:
+            filtered.append(cand)
+
+    return filtered
+
+
 @router.post("/scan-gmail", response_model=SmartImportParseResponseOut)
 def scan_gmail_subscriptions(
+    account_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SmartImportParseResponseOut:
-    token_row = current_user.google_oauth
-    if token_row is None or not token_row.access_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Gmail taraması için önce Google hesabınızla giriş yapmalısınız.",
-        )
+    accounts = sync_legacy_oauth_to_connected_accounts(db, current_user)
+    if account_id is not None:
+        target = next((a for a in accounts if a.id == account_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Bağlı Gmail hesabı bulunamadı.",
+            )
+        if not target.access_token or not has_gmail_scope(target.scopes):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Gmail okuma izni eksik (missing gmail.readonly scope). "
+                    "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
+                ),
+            )
+        target_accounts: list[ConnectedEmailAccount] = [target]
+    else:
+        if not accounts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Gmail taraması için önce Google hesabınızla giriş yapmalısınız.",
+            )
+        target_accounts = [
+            a for a in accounts if a.access_token and has_gmail_scope(a.scopes)
+        ]
+        if not target_accounts:
+            logger.warning(
+                "User %s attempted Gmail scan without gmail.readonly scope",
+                current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Gmail okuma izni eksik (missing gmail.readonly scope). "
+                    "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
+                ),
+            )
 
-    if not has_gmail_scope(token_row.scopes):
-        logger.warning(
-            "User %s attempted Gmail scan without gmail.readonly scope (scopes=%r)",
-            current_user.id,
-            token_row.scopes,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Gmail okuma izni eksik (missing gmail.readonly scope). "
-                "Lütfen Google ile tekrar bağlanıp izin ekranında Gmail okuma kutucuğunu işaretleyin."
-            ),
-        )
+    total_scanned = 0
+    all_candidates: list[ParsedSubscriptionCandidateOut] = []
+    succeeded_accounts = 0
+    last_exc: Exception | None = None
 
-    # Strictly processed in memory; raw email bodies are never persisted.
-    try:
-        creds = build_gmail_credentials(token_row, db)
-        scanned, candidates = fetch_and_scan_gmail(creds, max_results=GMAIL_SCAN_MAX_RESULTS)
-    except OAuthRefreshError as exc:
-        logger.error("Gmail token refresh error for user %s: %s", current_user.id, exc)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Google erişim belirteci yenilenemedi (token refresh error: {exc}). Lütfen Google ile tekrar bağlanın.",
-        ) from exc
-    except HttpError as exc:
-        resp_obj = getattr(exc, "resp", None)
-        status_code = getattr(resp_obj, "status", None)
-        _raise_for_gmail_http_error(current_user.id, status_code, _extract_google_api_reason(exc), exc)
-    except httpx.HTTPStatusError as exc:
-        _raise_for_gmail_http_error(
-            current_user.id,
-            exc.response.status_code,
-            _extract_google_api_reason(exc),
-            exc,
-        )
-    except Exception as exc:
+    # Strictly processed sequentially in memory; raw email bodies and addresses are never persisted or logged.
+    for acct in target_accounts:
+        try:
+            creds = build_gmail_credentials(acct, db)
+            scanned, candidates = fetch_and_scan_gmail(creds, max_results=GMAIL_SCAN_MAX_RESULTS)
+            for cand in candidates:
+                cand.source_email = acct.email
+            total_scanned += scanned
+            all_candidates.extend(candidates)
+            succeeded_accounts += 1
+        except Exception as exc:
+            last_exc = exc
+            if len(target_accounts) == 1:
+                break
+            logger.warning(
+                "Gmail scan skipped an account for user %s (%s)",
+                current_user.id,
+                type(exc).__name__,
+            )
+
+    if succeeded_accounts == 0 and last_exc is not None:
+        exc = last_exc
+        if isinstance(exc, OAuthRefreshError):
+            logger.error("Gmail token refresh error for user %s (%s)", current_user.id, type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google erişim belirteci yenilenemedi. Lütfen Google ile tekrar bağlanın.",
+            ) from exc
+        if isinstance(exc, HttpError):
+            resp_obj = getattr(exc, "resp", None)
+            status_code = getattr(resp_obj, "status", None)
+            _raise_for_gmail_http_error(current_user.id, status_code, _extract_google_api_reason(exc), exc)
+        if isinstance(exc, httpx.HTTPStatusError):
+            _raise_for_gmail_http_error(
+                current_user.id,
+                exc.response.status_code,
+                _extract_google_api_reason(exc),
+                exc,
+            )
         logger.error("Unexpected Gmail scan error for user %s (%s)", current_user.id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Gmail taraması tamamlanamadı. Lütfen daha sonra tekrar deneyin.",
         ) from exc
 
+    deduped = _deduplicate_candidates_and_existing(all_candidates, db, current_user.id)
+
     return SmartImportParseResponseOut(
         source_type="gmail",
         filename=None,
-        total_lines_scanned=scanned,
-        candidates=candidates,
+        total_lines_scanned=total_scanned,
+        candidates=deduped,
     )
 
 
@@ -238,13 +356,17 @@ def sync_gmail_if_stale(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> GmailSyncResponseOut:
+    accounts = sync_legacy_oauth_to_connected_accounts(db, current_user)
     token_row = current_user.google_oauth
-    if force and (token_row is None or not token_row.access_token):
+    if force and not accounts and (token_row is None or not token_row.access_token):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Gmail kontrolü için önce Google hesabınızla bağlanmalısınız.",
         )
-    if force and token_row is not None and not has_gmail_scope(token_row.scopes):
+    has_any_gmail = any(a.access_token and has_gmail_scope(a.scopes) for a in accounts) or bool(
+        token_row and has_gmail_scope(token_row.scopes)
+    )
+    if force and not has_any_gmail:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
