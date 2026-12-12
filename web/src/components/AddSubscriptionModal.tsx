@@ -369,7 +369,7 @@ export function AddSubscriptionModal({
     const defaultLabel = activeWorkspace.type === 'business' ? 'Şirket Kartı' : 'Sanal Kart';
     return list.map((c, idx) => ({
       ...c,
-      _rowId: `${c.service_name}-${idx}-${Date.now()}`,
+      _rowId: `${c.service_name}-${c.source_email ?? 'local'}-${idx}-${Date.now()}`,
       checked: true,
       payment_label: defaultLabel,
     }));

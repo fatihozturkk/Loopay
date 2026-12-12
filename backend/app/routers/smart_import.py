@@ -190,6 +190,8 @@ def _deduplicate_candidates_and_existing(
     candidates: list[ParsedSubscriptionCandidateOut],
     db: Session,
     user_id: str,
+    *,
+    primary_user_email: str = "",
 ) -> list[ParsedSubscriptionCandidateOut]:
     existing_rows = list(
         db.scalars(
@@ -199,32 +201,25 @@ def _deduplicate_candidates_and_existing(
         ).all()
     )
 
-    seen_exact: set[tuple[str, str, str, float, str, str]] = set()
-    cross_account_best: dict[tuple[str, str, str, float, str], ParsedSubscriptionCandidateOut] = {}
+    best_by_key: dict[tuple[str, str, str, str, str], ParsedSubscriptionCandidateOut] = {}
     ordered_unique: list[ParsedSubscriptionCandidateOut] = []
 
     for cand in candidates:
         base_key = _candidate_identity_key(cand)
         src_email = (cand.source_email or "").strip().lower()
-        amt = round(float(cand.amount), 2)
         status_key = (cand.status or "active").lower()
-        exact_key = (*base_key, amt, status_key, src_email)
-        if exact_key in seen_exact:
-            continue
-        seen_exact.add(exact_key)
-
-        date_key = (cand.detected_date or cand.suggested_next_renewal_date).isoformat()
-        forwarded_key = (*base_key, amt, date_key)
-        prev = cross_account_best.get(forwarded_key)
+        dedup_key = (*base_key, status_key, src_email)
+        prev = best_by_key.get(dedup_key)
         if prev is not None:
             if cand.confidence_score > prev.confidence_score:
                 idx = ordered_unique.index(prev)
                 ordered_unique[idx] = cand
-                cross_account_best[forwarded_key] = cand
+                best_by_key[dedup_key] = cand
             continue
-        cross_account_best[forwarded_key] = cand
+        best_by_key[dedup_key] = cand
         ordered_unique.append(cand)
 
+    primary_norm = primary_user_email.strip().lower()
     filtered: list[ParsedSubscriptionCandidateOut] = []
     for cand in ordered_unique:
         cand_key = _candidate_identity_key(cand)
@@ -236,7 +231,15 @@ def _deduplicate_candidates_and_existing(
             if row_key != cand_key:
                 continue
             row_src = (row.source_email or "").strip().lower()
-            if (cand_src and row_src == cand_src) or (not row_src and abs(float(row.amount) - cand_amt) < 0.01):
+            if cand_src and row_src:
+                if row_src == cand_src:
+                    already_tracked = True
+                    break
+            elif not row_src and cand_src and primary_norm and cand_src == primary_norm:
+                if abs(float(row.amount) - cand_amt) < 0.01:
+                    already_tracked = True
+                    break
+            elif not cand_src and not row_src and abs(float(row.amount) - cand_amt) < 0.01:
                 already_tracked = True
                 break
         if not already_tracked:
@@ -340,7 +343,12 @@ def scan_gmail_subscriptions(
             detail="Gmail taraması tamamlanamadı. Lütfen daha sonra tekrar deneyin.",
         ) from exc
 
-    deduped = _deduplicate_candidates_and_existing(all_candidates, db, current_user.id)
+    deduped = _deduplicate_candidates_and_existing(
+        all_candidates,
+        db,
+        current_user.id,
+        primary_user_email=(current_user.email or "").strip().lower(),
+    )
 
     return SmartImportParseResponseOut(
         source_type="gmail",

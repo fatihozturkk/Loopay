@@ -455,3 +455,54 @@ def test_gmail_pipeline_free_trial_detection_dates_and_edge_cases():
     assert by_srv["Notion"].amount == pytest.approx(10.0)
 
     assert "Dropbox" not in by_srv
+
+
+def test_gmail_pipeline_google_payments_gemini_student_and_zero_try_plans():
+    ref_today = date(2026, 12, 13)
+
+    # 1. payments-noreply@google.com 0,00 TL Google AI Pro / Gemini Student plan (1 year free)
+    _, cands_payments = parse_gmail_messages(
+        [
+            _html_msg(
+                "gemini-payments-student",
+                "Google Payments <payments-noreply@google.com>",
+                "Google One sipariş makbuzunuz",
+                "<table><tr><td>Google AI Pro (2 TB) - Gemini Öğrenci Planı</td><td>₺0,00</td></tr>"
+                "<tr><td>15 Aralık 2027 tarihinden itibaren aylık ₺219,99 otomatik yenileme</td></tr></table>",
+                "Thu, 10 Dec 2026 09:00:00 +0000",
+            )
+        ],
+        ref_today=ref_today,
+    )
+    assert len(cands_payments) == 1
+    gp = cands_payments[0]
+    assert gp.catalog_id == "google_one"
+    assert gp.service_name == "Google One / Gemini"
+    assert gp.intent == "FREE_TRIAL"
+    assert gp.status == "trial"
+    assert gp.amount == pytest.approx(219.99)
+    assert gp.currency == "TRY"
+    assert gp.trial_end_date == date(2027, 12, 15)
+
+    # 2. googleplay-noreply@google.com 0,00 TL Gemini student receipt without literal "deneme"
+    _, cands_play = parse_gmail_messages(
+        [
+            _html_msg(
+                "gemini-play-student",
+                "Google Play <googleplay-noreply@google.com>",
+                "Google Play Sipariş Makbuzunuz",
+                "<p>Google Gemini Pro Öğrenci Planı: ₺0,00 / 1 yıl ücretsiz. Sonrasında aylık ₺219,99.</p>",
+                "Fri, 11 Dec 2026 12:00:00 +0000",
+            )
+        ],
+        ref_today=ref_today,
+    )
+    assert len(cands_play) == 1
+    gplay = cands_play[0]
+    assert gplay.catalog_id == "google_one"
+    assert gplay.service_name == "Google One / Gemini"
+    assert gplay.intent == "FREE_TRIAL"
+    assert gplay.status == "trial"
+    assert gplay.amount == pytest.approx(219.99)
+    assert gplay.trial_end_date == date(2027, 12, 11)
+

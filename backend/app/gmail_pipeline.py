@@ -158,8 +158,9 @@ _GMAIL_STRICT_BILLING_CLAUSE = (
 
 _GMAIL_SENDER_BILLING_CLAUSE = (
     "(fatura OR makbuz OR makbuzun OR abonelik OR üyelik OR ödeme OR yenileme "
-    "OR iptal OR deneme OR sipariş OR receipt OR invoice OR subscription OR billing "
-    "OR renewal OR cancelled OR trial OR payment)"
+    "OR iptal OR deneme OR sipariş OR ücretsiz OR öğrenci "
+    "OR receipt OR invoice OR subscription OR billing "
+    "OR renewal OR cancelled OR trial OR payment OR student OR gemini OR \"google one\")"
 )
 
 _GMAIL_KEYWORD_CLAUSE = f"(category:purchases OR {_GMAIL_STRICT_BILLING_CLAUSE})"
@@ -260,12 +261,20 @@ _PROMO_TRIAL_INVITE_RE = re.compile(
 
 _STORE_RECEIPT_SENDERS = (
     "googleplay-noreply@google.com",
+    "payments-noreply@google.com",
+    "googleone-noreply@google.com",
     "no_reply@email.apple.com",
     "noreply@email.apple.com",
 )
 
 _TRIAL_KEYWORD_RE = re.compile(
     r"\b(?:ücretsiz\s+deneme|ucretsiz\s+deneme|deneme\s+s(?:ü|u)resi|deneme\s+d(?:ö|o)nemi|free\s+trial|trial\s+period)\b",
+    re.IGNORECASE,
+)
+
+_ZERO_PRICE_SUB_HINT_RE = re.compile(
+    r"\b(?:öğrenci|ogrenci|student|ücretsiz|ucretsiz|free\s+for|boyunca\s+ücretsiz"
+    r"|abonelik|subscription|plan|google\s+one|google\s+ai|gemini)\b",
     re.IGNORECASE,
 )
 
@@ -300,8 +309,10 @@ _TRIAL_END_ANCHOR_RE = re.compile(
     r"\b(?:"
     r"sona\s+erecek|sona\s+erer|bitecek|biter|tarihine\s+kadar|kadar\s+[üu]cretsiz"
     r"|ilk\s+[öo]deme|ilk\s+fatura|[üu]cretlendirilecek|biti[şs]\s+tarihi"
+    r"|otomatik\s+yenileme|sonraki\s+(?:[öo]deme|fatura|yenileme)|tarihinden\s+itibaren"
     r"|ends\s+on|ends|expires\s+on|expires|until|through"
     r"|billed\s+on|billing\s+begins|first\s+(?:charge|payment|billing)|renews\s+on|charged\s+on"
+    r"|next\s+(?:billing|payment|renewal)|starting\s+on"
     r")\b",
     re.IGNORECASE,
 )
@@ -319,6 +330,7 @@ _TRIAL_TEXT_MDY_RE = re.compile(
 _DURATION_DAYS_RE = re.compile(r"\b(?P<n>\d{1,3})\s*[- ]?(?:günlük|gunluk|gün|gun|days?)\b", re.IGNORECASE)
 _DURATION_WEEKS_RE = re.compile(r"\b(?P<n>\d{1,2})\s*[- ]?(?:haftalık|haftalik|hafta|weeks?)\b", re.IGNORECASE)
 _DURATION_MONTHS_RE = re.compile(r"\b(?P<n>\d{1,2})\s*[- ]?(?:aylık|aylik|ay|months?)\b", re.IGNORECASE)
+_DURATION_YEARS_RE = re.compile(r"\b(?P<n>\d{1,2})\s*[- ]?(?:yıllık|yillik|yıl|yil|years?)\b", re.IGNORECASE)
 _TRIAL_PROXIMITY_KW_RE = re.compile(r"\b(?:ücretsiz|ucretsiz|deneme|free|trial)\b", re.IGNORECASE)
 
 _GENERIC_LEGAL_NOTICE_RE = re.compile(
@@ -508,6 +520,7 @@ _CORPORATE_OR_ANNUAL_OVERRIDE_RE = re.compile(
 _TRUSTED_HIGH_BILLING_ADDRESSES = (
     "googleplay-noreply@google.com",
     "payments-noreply@google.com",
+    "googleone-noreply@google.com",
     "no_reply@email.apple.com",
     "noreply@email.apple.com",
 )
@@ -593,8 +606,9 @@ _SENDER_DOMAIN_INDEX: list[tuple[str, CatalogServiceOut]] = sorted(
 )
 
 _GOOGLE_AI_STRICT_RE = re.compile(
-    r"\b(?:google\s+ai\s+(?:pro|ultra|premium)|gemini\s+(?:advanced|pro|ultra)|google\s+one\s+ai)\b"
-    r"|(?:\bgemini\b(?=.*\b(?:google|abonelik|subscription|plan|monthly|aylık|yıllık|annual|deneme|trial)\b))",
+    r"\b(?:google\s+ai\s+(?:pro|plus|ultra|premium|plan)|gemini\s+(?:advanced|pro|plus|ultra|öğrenci|ogrenci|student)|google\s+one\s+(?:ai|öğrenci|ogrenci|student))\b"
+    r"|(?:\bgoogle\b.*\bgemini\b)"
+    r"|(?:\bgemini\b(?=.*\b(?:google|abonelik|subscription|plan|monthly|aylık|yıllık|annual|deneme|trial|öğrenci|ogrenci|student)\b))",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -1318,8 +1332,8 @@ def _is_confirmed_free_trial(from_address: str, combined_text: str) -> bool:
         return True
     if (
         from_address in _STORE_RECEIPT_SENDERS
-        and _TRIAL_KEYWORD_RE.search(combined_text)
         and _ZERO_CURRENCY_RE.search(combined_text)
+        and (_TRIAL_KEYWORD_RE.search(combined_text) or _ZERO_PRICE_SUB_HINT_RE.search(combined_text))
     ):
         return True
     return False
@@ -1331,7 +1345,7 @@ def _lookup_month(token: str) -> int | None:
 
 
 def _is_valid_trial_end_date(dt: date | None, start: date) -> bool:
-    return dt is not None and start < dt <= (start + timedelta(days=366))
+    return dt is not None and start < dt <= (start + timedelta(days=460))
 
 
 def _resolve_trial_date_match(
@@ -1396,12 +1410,13 @@ def _extract_trial_dates(combined_text: str, trial_start_date: date) -> tuple[da
     if best_explicit is not None:
         return best_explicit[1], True
 
-    # Priority 2: Duration phrase fallback (days / weeks / months)
+    # Priority 2: Duration phrase fallback (days / weeks / months / years)
     duration_candidates: list[tuple[int, int, date]] = []
     for regex, mult in (
         (_DURATION_DAYS_RE, 1),
         (_DURATION_WEEKS_RE, 7),
         (_DURATION_MONTHS_RE, 30),
+        (_DURATION_YEARS_RE, 365),
     ):
         for dm in regex.finditer(combined_text):
             count = int(dm.group("n"))

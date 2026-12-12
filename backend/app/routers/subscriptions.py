@@ -299,6 +299,8 @@ def bulk_create_subscriptions(
         ).all()
     )
 
+    primary_norm = (current_user.email or "").strip().lower()
+
     def _find_matching_existing(item_data: dict) -> Subscription | None:
         src_email = (item_data.get("source_email") or "").strip().lower()
         if not src_email:
@@ -312,7 +314,10 @@ def bulk_create_subscriptions(
             if row_key != item_key or row.currency != item_cur or row.billing_cycle != item_cycle:
                 continue
             row_src = (row.source_email or "").strip().lower()
-            if row_src == src_email or (not row_src and abs(float(row.amount) - item_amt) < 0.01):
+            if row_src:
+                if row_src == src_email:
+                    return row
+            elif primary_norm and src_email == primary_norm and abs(float(row.amount) - item_amt) < 0.01:
                 return row
         return None
 

@@ -3381,5 +3381,157 @@ def test_multi_gmail_link_accounts_sequential_scan_dedup_and_delete(
     assert [a["email"] for a in accts_after] == [primary_email]
 
 
+def test_multi_gmail_same_service_gemini_dedup_by_source_email(client: TestClient, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from app.database import SessionLocal
+    from app.google_oauth import GMAIL_READONLY_SCOPE
+    from app.models import ConnectedEmailAccount
+    from app.schemas import ParsedSubscriptionCandidateOut
+
+    primary_email = f"dup_primary_{date.today().isoformat()}_{id(client)}@gmail.com"
+    second_email = f"dup_second_{date.today().isoformat()}_{id(client)}@gmail.com"
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": primary_email,
+            "full_name": "Multi Gemini User",
+            "password": "securepassword123",
+        },
+    )
+    assert reg.status_code == 201
+    user_id = reg.json()["user"]["id"]
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    ws_id = client.get("/api/workspaces", headers=headers).json()[0]["id"]
+
+    # Connect two Gmail accounts + seed a legacy source_email=None Gemini sub from 1st Gmail
+    db = SessionLocal()
+    try:
+        acct1 = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=primary_email,
+            access_token="tok-1",
+            refresh_token="ref-1",
+            token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+        )
+        acct2 = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=second_email,
+            access_token="tok-2",
+            refresh_token="ref-2",
+            token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+        )
+        db.add_all([acct1, acct2])
+        db.commit()
+        db.refresh(acct2)
+        second_id = acct2.id
+    finally:
+        db.close()
+
+    # Save legacy (source_email=None) Google One / Gemini 219.99 TRY from 1st account
+    create_legacy = client.post(
+        "/api/subscriptions",
+        headers=headers,
+        json={
+            "workspace_id": ws_id,
+            "service_name": "Google One / Gemini",
+            "catalog_id": "google_one",
+            "category": "Yapay Zeka",
+            "amount": 219.99,
+            "currency": "TRY",
+            "billing_cycle": "monthly",
+            "status": "active",
+            "next_renewal_date": (date.today() + timedelta(days=20)).isoformat(),
+            "payment_label": "Sanal Kart",
+        },
+    )
+    assert create_legacy.status_code == 201
+
+    same_date = date.today() - timedelta(days=2)
+    next_date = date.today() + timedelta(days=28)
+
+    def _gemini_cand():
+        return ParsedSubscriptionCandidateOut(
+            service_name="Google One / Gemini",
+            amount=219.99,
+            currency="TRY",
+            detected_date=same_date,
+            suggested_next_renewal_date=next_date,
+            billing_cycle="monthly",
+            confidence="high",
+            confidence_score=95,
+            catalog_id="google_one",
+            category="Yapay Zeka",
+            cancel_url="https://one.google.com/settings",
+            icon_key="google",
+            brand_color="#4285F4",
+            source_excerpt="Google One AI Pro",
+            detection_reason="explicit_subscription",
+            intent="RECEIPT",
+            status="active",
+        )
+
+    monkeypatch.setattr(
+        "app.routers.smart_import.build_gmail_credentials",
+        lambda acct, session: SimpleNamespace(token=acct.access_token, account_email=acct.email),
+    )
+    monkeypatch.setattr(
+        "app.routers.smart_import.fetch_and_scan_gmail",
+        lambda creds, max_results=90: (5, [_gemini_cand()]),
+    )
+
+    # 1. Scanning ONLY 2nd Gmail MUST still surface Gemini (not suppressed by 1st Gmail legacy row)
+    scan_second = client.post(f"/api/import/scan-gmail?account_id={second_id}", headers=headers)
+    assert scan_second.status_code == 200
+    second_cands = scan_second.json()["candidates"]
+    assert len(second_cands) == 1
+    assert second_cands[0]["catalog_id"] == "google_one"
+    assert second_cands[0]["source_email"] == second_email
+
+    # 2. Saving 2nd Gmail Gemini creates a second row with source_email=second_email
+    b2 = client.post(
+        "/api/subscriptions/bulk",
+        headers=headers,
+        json={
+            "workspace_id": ws_id,
+            "items": [
+                {
+                    "service_name": second_cands[0]["service_name"],
+                    "catalog_id": second_cands[0]["catalog_id"],
+                    "category": second_cands[0]["category"],
+                    "amount": second_cands[0]["amount"],
+                    "currency": second_cands[0]["currency"],
+                    "billing_cycle": second_cands[0]["billing_cycle"],
+                    "status": "active",
+                    "next_renewal_date": second_cands[0]["suggested_next_renewal_date"],
+                    "payment_label": "Sanal Kart",
+                    "source_email": second_cands[0]["source_email"],
+                }
+            ],
+        },
+    )
+    assert b2.status_code == 201
+    all_subs = client.get(f"/api/subscriptions?workspace_id={ws_id}", headers=headers).json()
+    assert len(all_subs) == 2
+    assert {s["source_email"] for s in all_subs} == {None, second_email}
+
+    # 3. Scanning BOTH accounts when neither is in DB keeps BOTH Gemini candidates (one per source_email)
+    for s in all_subs:
+        client.delete(f"/api/subscriptions/{s['id']}", headers=headers)
+
+    scan_both = client.post("/api/import/scan-gmail", headers=headers)
+    assert scan_both.status_code == 200
+    both_cands = scan_both.json()["candidates"]
+    assert len(both_cands) == 2
+    assert {c["source_email"] for c in both_cands} == {primary_email, second_email}
+
+
+
 
 
