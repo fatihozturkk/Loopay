@@ -5,6 +5,7 @@ import type {
   BulkSubscriptionCreateResponse,
   CatalogService,
   ConnectedEmailAccount,
+  DeleteGoogleAccountResponse,
   DevicePushTokenOut,
   DevicePushTokenRegister,
   FeedbackCreate,
@@ -154,9 +155,13 @@ export class LoopayApiClient {
     return this.request<GoogleLinkUrlResponse>(`/api/auth/google/link?${query.toString()}`);
   }
 
-  deleteGoogleAccount(accountId: string): Promise<{ ok: boolean; deleted_id: string }> {
-    return this.request<{ ok: boolean; deleted_id: string }>(
-      `/api/auth/google/accounts/${encodeURIComponent(accountId)}`,
+  deleteGoogleAccount(
+    accountId: string,
+    deleteSubscriptions = false
+  ): Promise<DeleteGoogleAccountResponse> {
+    const qs = deleteSubscriptions ? '?delete_subscriptions=true' : '?delete_subscriptions=false';
+    return this.request<DeleteGoogleAccountResponse>(
+      `/api/auth/google/accounts/${encodeURIComponent(accountId)}${qs}`,
       { method: 'DELETE' }
     );
   }

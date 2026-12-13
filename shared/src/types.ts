@@ -28,12 +28,19 @@ export interface ConnectedEmailAccount {
   provider: string;
   email: string;
   gmail_connected: boolean;
+  subscription_count: number;
   created_at: string;
   updated_at: string;
 }
 
 export interface GoogleLinkUrlResponse {
   auth_url: string;
+}
+
+export interface DeleteGoogleAccountResponse {
+  ok: boolean;
+  deleted_id: string;
+  deleted_subscriptions_count: number;
 }
 
 export interface AuthResponse {

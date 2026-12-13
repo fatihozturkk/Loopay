@@ -3,6 +3,7 @@ import {
   LoopayApiClient,
   LoopayApiError,
   type ConnectedEmailAccount,
+  type DeleteGoogleAccountResponse,
   type User,
   type Workspace,
   type WorkspaceType,
@@ -33,7 +34,10 @@ interface AuthContextValue {
   startGoogleLogin: (options?: { openImport?: boolean }) => void;
   startGoogleLink: (options?: { openImport?: boolean }) => Promise<void>;
   refreshConnectedAccounts: () => Promise<void>;
-  disconnectGoogleAccount: (accountId: string) => Promise<void>;
+  disconnectGoogleAccount: (
+    accountId: string,
+    deleteSubscriptions?: boolean
+  ) => Promise<DeleteGoogleAccountResponse>;
   clearOauthError: () => void;
   setGmailScopeMissing: (missing: boolean) => void;
   clearGmailScopeMissing: () => void;
@@ -247,9 +251,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [api]);
 
   const disconnectGoogleAccount = useCallback(
-    async (accountId: string) => {
-      await api.deleteGoogleAccount(accountId);
+    async (accountId: string, deleteSubscriptions = false) => {
+      const res = await api.deleteGoogleAccount(accountId, deleteSubscriptions);
       await refreshConnectedAccounts();
+      return res;
     },
     [api, refreshConnectedAccounts]
   );

@@ -153,6 +153,7 @@ export function AddSubscriptionModal({
     gmailScopeMissing,
     setGmailScopeMissing,
     startGoogleLogin,
+    refreshConnectedAccounts,
   } = useAuth();
   const { showToast } = useToast();
 
@@ -217,7 +218,8 @@ export function AddSubscriptionModal({
       .getFxRates()
       .then(setFxRates)
       .catch(() => {});
-  }, [open, activeWorkspace, initialTab, defaultCycle, api]);
+    void refreshConnectedAccounts().catch(() => {});
+  }, [open, activeWorkspace, initialTab, defaultCycle, api, refreshConnectedAccounts]);
 
   const filteredCatalog = useMemo(() => {
     const q = quickQuery.trim().toLowerCase();
@@ -1071,6 +1073,7 @@ export function AddSubscriptionModal({
 
                   <ConnectedGmailAccountsPanel
                     onScanAccount={handleScanGmail}
+                    onAccountDisconnected={onCreated}
                     parsing={parsing}
                     openImportOnLink={true}
                   />

@@ -326,7 +326,10 @@ export function SettingsPage({
           )}
 
           <div className="mt-4">
-            <ConnectedGmailAccountsPanel openImportOnLink={false} />
+            <ConnectedGmailAccountsPanel
+              openImportOnLink={false}
+              onAccountDisconnected={onRefresh}
+            />
           </div>
         </div>
 

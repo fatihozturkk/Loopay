@@ -6,7 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -20,10 +20,11 @@ from ..google_oauth import (
     normalize_expiry_utc_naive,
     sync_legacy_oauth_to_connected_accounts,
 )
-from ..models import ConnectedEmailAccount, GoogleOAuthToken, User
+from ..models import ConnectedEmailAccount, GoogleOAuthToken, Subscription, User, Workspace
 from ..schemas import (
     AuthResponse,
     ConnectedEmailAccountOut,
+    GoogleAccountDeleteOut,
     GoogleAuthStatusOut,
     GoogleLinkUrlOut,
     LoginRequest,
@@ -276,6 +277,29 @@ def google_link(
     return RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
 
 
+def _get_account_subscriptions(
+    db: Session, user: User, account_email: str
+) -> list[Subscription]:
+    norm_email = (account_email or "").strip().lower()
+    if not norm_email:
+        return []
+    primary_email = (user.email or "").strip().lower()
+    email_cond = func.lower(func.trim(Subscription.source_email)) == norm_email
+    if norm_email == primary_email:
+        email_cond = or_(email_cond, Subscription.source_email.is_(None))
+    return list(
+        db.scalars(
+            select(Subscription)
+            .join(Workspace, Subscription.workspace_id == Workspace.id)
+            .where(
+                Workspace.user_id == user.id,
+                Subscription.status != "cancelled",
+                email_cond,
+            )
+        ).all()
+    )
+
+
 @router.get("/google/accounts", response_model=list[ConnectedEmailAccountOut])
 def list_connected_google_accounts(
     current_user: User = Depends(get_current_user),
@@ -288,6 +312,7 @@ def list_connected_google_accounts(
             provider=acct.provider,
             email=acct.email,
             gmail_connected=bool(acct.access_token and has_gmail_scope(acct.scopes)),
+            subscription_count=len(_get_account_subscriptions(db, current_user, acct.email)),
             created_at=acct.created_at,
             updated_at=acct.updated_at,
         )
@@ -295,12 +320,13 @@ def list_connected_google_accounts(
     ]
 
 
-@router.delete("/google/accounts/{account_id}")
+@router.delete("/google/accounts/{account_id}", response_model=GoogleAccountDeleteOut)
 def delete_connected_google_account(
     account_id: str,
+    delete_subscriptions: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> dict[str, object]:
+) -> GoogleAccountDeleteOut:
     acct = db.get(ConnectedEmailAccount, account_id)
     if acct is None or acct.user_id != current_user.id:
         raise HTTPException(
@@ -309,13 +335,24 @@ def delete_connected_google_account(
         )
 
     deleted_email = (acct.email or "").strip().lower()
+    deleted_subs_count = 0
+    if delete_subscriptions:
+        matched_subs = _get_account_subscriptions(db, current_user, deleted_email)
+        for sub in matched_subs:
+            db.delete(sub)
+        deleted_subs_count = len(matched_subs)
+
     db.delete(acct)
     if deleted_email == (current_user.email or "").strip().lower():
         legacy = db.get(GoogleOAuthToken, current_user.id)
         if legacy is not None:
             db.delete(legacy)
     db.commit()
-    return {"ok": True, "deleted_id": account_id}
+    return GoogleAccountDeleteOut(
+        ok=True,
+        deleted_id=account_id,
+        deleted_subscriptions_count=deleted_subs_count,
+    )
 
 
 def _upsert_connected_email_account(

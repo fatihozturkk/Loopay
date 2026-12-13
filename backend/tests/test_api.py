@@ -3532,6 +3532,165 @@ def test_multi_gmail_same_service_gemini_dedup_by_source_email(client: TestClien
     assert {c["source_email"] for c in both_cands} == {primary_email, second_email}
 
 
+def test_disconnect_google_account_subscription_count_and_optional_delete(
+    client: TestClient, caplog
+):
+    import logging
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import SessionLocal
+    from app.google_oauth import GMAIL_READONLY_SCOPE
+    from app.models import ConnectedEmailAccount
+
+    primary_email = f"disc_primary_{date.today().isoformat()}_{id(client)}@gmail.com"
+    second_email = f"disc_second_{date.today().isoformat()}_{id(client)}@gmail.com"
+    third_email = f"disc_third_{date.today().isoformat()}_{id(client)}@gmail.com"
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": primary_email,
+            "full_name": "Disconnect User",
+            "password": "securepassword123",
+        },
+    )
+    assert reg.status_code == 201
+    user_id = reg.json()["user"]["id"]
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    workspaces = client.get("/api/workspaces", headers=headers).json()
+    personal_ws = next(w["id"] for w in workspaces if w["type"] == "personal")
+    business_ws = next(w["id"] for w in workspaces if w["type"] == "business")
+
+    db = SessionLocal()
+    try:
+        a1 = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=primary_email,
+            access_token="t1",
+            refresh_token="r1",
+            token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+        )
+        a2 = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=second_email,
+            access_token="t2",
+            refresh_token="r2",
+            token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+        )
+        a3 = ConnectedEmailAccount(
+            user_id=user_id,
+            provider="gmail",
+            email=third_email,
+            access_token="t3",
+            refresh_token="r3",
+            token_expiry=datetime.now(timezone.utc) + timedelta(hours=1),
+            scopes=f"openid email {GMAIL_READONLY_SCOPE}",
+        )
+        db.add_all([a1, a2, a3])
+        db.commit()
+        for row in (a1, a2, a3):
+            db.refresh(row)
+        a1_id, a2_id, a3_id = a1.id, a2.id, a3.id
+    finally:
+        db.close()
+
+    future_iso = (date.today() + timedelta(days=15)).isoformat()
+    # Create:
+    # - 1 active sub with source_email=None (legacy primary)
+    # - 1 active sub with source_email=primary_email.upper() (case-insensitive)
+    # - 1 cancelled sub with source_email=primary_email (must NOT count)
+    # - 2 active subs across personal + business with source_email=second_email.upper()
+    # - 1 active sub with source_email=third_email
+    to_create = [
+        (personal_ws, "Netflix", "active", None),
+        (personal_ws, "Spotify", "active", primary_email.upper()),
+        (personal_ws, "Disney+", "cancelled", primary_email),
+        (personal_ws, "Google One / Gemini", "active", second_email.upper()),
+        (business_ws, "Figma Professional", "active", second_email),
+        (personal_ws, "Kick", "active", third_email),
+    ]
+    for ws_id, name, st, src in to_create:
+        resp = client.post(
+            "/api/subscriptions",
+            headers=headers,
+            json={
+                "workspace_id": ws_id,
+                "service_name": name,
+                "category": "Yayın & Medya",
+                "amount": 100.0,
+                "currency": "TRY",
+                "billing_cycle": "monthly",
+                "status": st,
+                "next_renewal_date": future_iso,
+                "payment_label": "Sanal Kart",
+                "source_email": src,
+            },
+        )
+        assert resp.status_code == 201
+
+    # 1. Verify subscription_count per account
+    accts = client.get("/api/auth/google/accounts", headers=headers).json()
+    by_email = {a["email"]: a for a in accts}
+    assert by_email[primary_email]["subscription_count"] == 2  # Netflix (NULL) + Spotify (primary), excludes cancelled Disney+
+    assert by_email[second_email]["subscription_count"] == 2  # Gemini + Figma
+    assert by_email[third_email]["subscription_count"] == 1  # Kick
+
+    # 2. Default DELETE (delete_subscriptions=false) keeps third_email's Kick subscription
+    with caplog.at_level(logging.INFO, logger="app"):
+        del_keep = client.delete(f"/api/auth/google/accounts/{a3_id}", headers=headers)
+    assert del_keep.status_code == 200
+    assert del_keep.json() == {
+        "ok": True,
+        "deleted_id": a3_id,
+        "deleted_subscriptions_count": 0,
+    }
+    p_subs = client.get(f"/api/subscriptions?workspace_id={personal_ws}", headers=headers).json()
+    assert any(s["service_name"] == "Kick" for s in p_subs)
+
+    # 3. DELETE second_email with delete_subscriptions=true removes BOTH Gemini & Figma across workspaces
+    with caplog.at_level(logging.INFO, logger="app"):
+        del_second = client.delete(
+            f"/api/auth/google/accounts/{a2_id}?delete_subscriptions=true",
+            headers=headers,
+        )
+    assert del_second.status_code == 200
+    assert del_second.json() == {
+        "ok": True,
+        "deleted_id": a2_id,
+        "deleted_subscriptions_count": 2,
+    }
+    p_subs_after = client.get(f"/api/subscriptions?workspace_id={personal_ws}", headers=headers).json()
+    b_subs_after = client.get(f"/api/subscriptions?workspace_id={business_ws}", headers=headers).json()
+    assert not any(s["service_name"] == "Google One / Gemini" for s in p_subs_after)
+    assert b_subs_after == []
+    assert any(s["service_name"] == "Netflix" for s in p_subs_after)
+    assert any(s["service_name"] == "Spotify" for s in p_subs_after)
+    assert any(s["service_name"] == "Kick" for s in p_subs_after)
+
+    # 4. DELETE primary_email with delete_subscriptions=true also removes legacy source_email=NULL rows
+    del_primary = client.delete(
+        f"/api/auth/google/accounts/{a1_id}?delete_subscriptions=true",
+        headers=headers,
+    )
+    assert del_primary.status_code == 200
+    assert del_primary.json()["deleted_subscriptions_count"] == 2
+
+    p_subs_final = client.get(f"/api/subscriptions?workspace_id={personal_ws}", headers=headers).json()
+    # Cancelled Disney+ and third_email Kick remain; Netflix & Spotify were deleted
+    assert {s["service_name"] for s in p_subs_final} == {"Disney+", "Kick"}
+
+    # Privacy: no email addresses leaked into logs
+    log_text = "\n".join(rec.message for rec in caplog.records)
+    assert primary_email not in log_text
+    assert second_email not in log_text
+    assert third_email not in log_text
+
+
+
 
 
 

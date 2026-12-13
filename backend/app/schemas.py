@@ -130,12 +130,19 @@ class ConnectedEmailAccountOut(BaseModel):
     provider: str
     email: str
     gmail_connected: bool
+    subscription_count: int = 0
     created_at: datetime
     updated_at: datetime
 
 
 class GoogleLinkUrlOut(BaseModel):
     auth_url: str
+
+
+class GoogleAccountDeleteOut(BaseModel):
+    ok: bool = True
+    deleted_id: str
+    deleted_subscriptions_count: int = 0
 
 
 class RegisterRequest(BaseModel):

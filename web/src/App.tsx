@@ -48,6 +48,7 @@ function LoopayShell() {
     linkedGmailNotice,
     setGmailScopeMissing,
     clearLinkedGmailNotice,
+    refreshConnectedAccounts,
     pendingOpenSmartImport,
     clearPendingOpenSmartImport,
   } = useAuth();
@@ -153,13 +154,14 @@ function LoopayShell() {
       setSubscriptions(subs);
       setSummary(sum);
       void refreshNotifications();
+      void refreshConnectedAccounts().catch(() => {});
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Veriler yüklenirken bir hata oluştu.',
         'error'
       );
     }
-  }, [activeWorkspace, api, refreshNotifications, showToast]);
+  }, [activeWorkspace, api, refreshConnectedAccounts, refreshNotifications, showToast]);
 
   useEffect(() => {
     void refreshData();
